@@ -1,0 +1,130 @@
+// =====================================================================
+// HUNT DROP #14 | ARTEX agentic intrusions: web shell -> AD -> tunnel
+// Builds on Intel Drop #40 (FBI FLASH-20261113-001, TLP:CLEAR, 13 Nov 2026)
+// Platform: Microsoft Defender XDR Advanced Hunting (KQL)
+// STATUS: UNTESTED in a live tenant. Test and tune in a lab/tenant before use.
+// Default window: 14 days (Timestamp > ago(14d)).
+// =====================================================================
+
+// ---------------------------------------------------------------------
+// H1a | Web shell execution: web server process spawns shell / recon
+// ATT&CK: T1505.003, T1059, T1059.001 (FLASH); T1190 (FLASH, initial access)
+// Hypothesis: if ARTEX planted an ASPX/JSP/PHP web shell on one of our
+//   internet-facing apps, the web server worker will spawn cmd/PowerShell/
+//   sh and discovery binaries it never normally runs.
+// Expected noise: MEDIUM - app health checks, deployment scripts, Java apps
+//   that shell out legitimately. Baseline per host, allow-list by
+//   ProcessCommandLine and parent folder.
+// Licence: Defender for Endpoint P2 (Windows + Linux server onboarding).
+// ---------------------------------------------------------------------
+let WebParents = dynamic(["w3wp.exe","tomcat.exe","tomcat8.exe","tomcat9.exe","tomcat10.exe",
+                          "java.exe","javaw.exe","php-cgi.exe","php.exe","httpd.exe","nginx.exe",
+                          "java","php-fpm","php","httpd","apache2","nginx"]);
+let Children  = dynamic(["cmd.exe","powershell.exe","pwsh.exe","whoami.exe","net.exe","net1.exe",
+                          "nltest.exe","certutil.exe","curl.exe","bitsadmin.exe","systeminfo.exe",
+                          "ipconfig.exe","tasklist.exe","sh","bash","dash","whoami","id","uname",
+                          "curl","wget","nc","ncat"]);
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where InitiatingProcessFileName in~ (WebParents)
+| where FileName in~ (Children)
+| summarize Executions = count(), FirstSeen = min(Timestamp), LastSeen = max(Timestamp),
+            Children = make_set(FileName, 20), SampleCmds = make_set(ProcessCommandLine, 10)
+            by DeviceName, InitiatingProcessFileName, InitiatingProcessAccountName
+| order by Executions asc   // rare first: a few odd children beat a noisy baseline
+
+// ---------------------------------------------------------------------
+// H1b | Web shell drop: new .aspx/.jsp/.jspx/.php written by a web/shell process
+// ATT&CK: T1505.003, T1105 (FLASH: "*.aspx or *.jsp files in unexpected web
+//   application paths"; "JSP and PHP web shells (including via MySQL log poisoning)")
+// Expected noise: MEDIUM-HIGH during deployments. Allow-list deployment
+//   accounts / msdeploy / CI agents and change windows.
+// ---------------------------------------------------------------------
+DeviceFileEvents
+| where Timestamp > ago(14d)
+| where ActionType in ("FileCreated","FileRenamed","FileModified")
+| where FileName matches regex @"(?i)\.(aspx|ashx|asmx|jsp|jspx|php|phtml)$"
+| where InitiatingProcessFileName in~ ("w3wp.exe","java.exe","tomcat9.exe","php-cgi.exe","httpd.exe",
+                                       "mysqld.exe","mysqld","cmd.exe","powershell.exe","pwsh.exe",
+                                       "java","php-fpm","httpd","apache2","nginx","sh","bash")
+| project Timestamp, DeviceName, ActionType, FolderPath, FileName,
+          InitiatingProcessFileName, InitiatingProcessCommandLine, InitiatingProcessAccountName, SHA256
+| order by Timestamp desc
+
+// ---------------------------------------------------------------------
+// H2a | DCSync: directory replication requested by a non-DC
+// ATT&CK: FLASH text "DCSync to steal domain krbtgt key" (no ID given) ->
+//   T1003.006 [ANALYST MAPPING]
+// Hypothesis: ARTEX reached domain privilege and replicated secrets from a
+//   workstation/server that is not a domain controller.
+// Licence: Defender for Identity sensors on DCs.
+// Note: ActionType "Directory Services replication" taken from Microsoft
+//   Tech Community example (2020); confirm the value in your tenant with
+//   IdentityDirectoryEvents | distinct ActionType.
+// Expected noise: LOW - Entra Connect / AD sync servers and new DCs. Allow-list them.
+// ---------------------------------------------------------------------
+let DCs = IdentityDirectoryEvents
+    | where Timestamp > ago(30d)
+    | where isnotempty(DestinationDeviceName)
+    | distinct DC = tolower(DestinationDeviceName);
+IdentityDirectoryEvents
+| where Timestamp > ago(14d)
+| where ActionType == "Directory Services replication"
+| where tolower(DeviceName) !in (DCs)
+| project Timestamp, DeviceName, IPAddress, AccountName, AccountDomain,
+          DestinationDeviceName, AdditionalFields
+| order by Timestamp desc
+
+// ---------------------------------------------------------------------
+// H2b | Kerberoasting / DCSync / AD enumeration tooling on endpoints
+// ATT&CK: T1558.003 (FLASH, printed "T11558.003"), T1087.002 (FLASH),
+//   T1059.001 (FLASH); T1003.006 [ANALYST MAPPING]
+// Command-line strings below are ANALYST-SELECTED common tooling, not from the FLASH.
+// Expected noise: LOW-MEDIUM - red team, AD admins running Get-ADDomainController.
+// ---------------------------------------------------------------------
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where ProcessCommandLine has_any ("lsadump::dcsync","Invoke-Kerberoast","GetUserSPNs",
+                                    "secretsdump","kerberoast","asktgs","Get-ADDomainController",
+                                    "nltest /dclist","ms-Mcs-AdmPwd","Get-LapsADPassword")
+| project Timestamp, DeviceName, AccountName, FileName, ProcessCommandLine,
+          InitiatingProcessFileName, InitiatingProcessCommandLine
+| order by Timestamp desc
+
+// ---------------------------------------------------------------------
+// H3a | Tunnels, webhook.site output and non-browser LLM API egress
+// ATT&CK: T1572, T1090, T1071.001 (FLASH: "Tunneled traffic via Chisel and
+//   SoftEther"; "Sent command output to rotating webhook.site endpoints";
+//   LLM API endpoints as network indicators)
+// Expected noise: MEDIUM - developers and sanctioned AI tools call LLM APIs.
+//   Focus on servers, web hosts, DCs and service accounts.
+// ---------------------------------------------------------------------
+let LlmAndExfil = dynamic(["api.anthropic.com","api.deepseek.com","open.bigmodel.cn","api.x.ai",
+                           "xcai.pro","webhook.site","api.db-ip.com"]);
+let Browsers = dynamic(["chrome.exe","msedge.exe","firefox.exe","brave.exe","iexplore.exe","opera.exe"]);
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where RemoteUrl has_any (LlmAndExfil)
+     or InitiatingProcessFileName has_any ("chisel","vpnclient","vpncmd","softether")
+| where InitiatingProcessFileName !in~ (Browsers)
+| summarize Connections = count(), FirstSeen = min(Timestamp), LastSeen = max(Timestamp),
+            Urls = make_set(RemoteUrl, 20), Cmds = make_set(InitiatingProcessCommandLine, 5)
+            by DeviceName, InitiatingProcessFileName, InitiatingProcessAccountName
+| order by Connections desc
+
+// ---------------------------------------------------------------------
+// H3b | IOC sweep - FBI FLASH-20261113-001 IOC table (IPs + domain)
+// Infrastructure rotates: a miss is not a clean bill of health.
+// Expected noise: LOW. Shared hosting/VPS ranges possible - verify before acting.
+// ---------------------------------------------------------------------
+let ArtexIPs = dynamic(["38.244.50.120","144.172.64.60","144.172.64.99","144.172.64.128",
+    "187.15.88.186","187.15.90.217","187.15.89.186","101.53.80.20","205.214.59.31",
+    "124.155.252.63","154.201.79.246","23.248.249.90","23.158.220.98","103.248.148.84",
+    "203.160.133.172","209.209.85.38","199.19.95.66","199.19.95.67","199.19.95.68",
+    "91.92.240.238","85.11.168.45","178.16.54.129","31.77.229.35","85.11.167.52"]);
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where RemoteIP in (ArtexIPs) or RemoteUrl has "xcai.pro"
+| project Timestamp, DeviceName, ActionType, RemoteIP, RemotePort, RemoteUrl,
+          InitiatingProcessFileName, InitiatingProcessCommandLine, InitiatingProcessAccountName
+| order by Timestamp desc

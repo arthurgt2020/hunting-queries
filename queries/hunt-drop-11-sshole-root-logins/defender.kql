@@ -1,0 +1,149 @@
+// =====================================================================================
+// Hunt Drop #11 | SSHole: Hunting Root Logins That Skipped the Password
+// Builds on Intel Drop #33 (OpenSSH CVE-2026-123158 "SSHole", fixed in 10.6p2)
+// Platform: Microsoft Defender XDR Advanced Hunting (Defender for Endpoint P2, Linux sensor)
+// STATUS: UNTESTED in a live tenant. Test and tune in a lab/tenant before any use.
+// ATT&CK IDs below are ANALYST MAPPINGS (the sources do not publish ATT&CK IDs).
+// COVERAGE WARNING: Alpine/musl is not on the MDE Linux supported-distribution list, so
+// the hosts that are actually vulnerable may have no sensor. These hunts cover onboarded
+// Linux hosts (and see the same post-exploitation pattern anywhere it occurs).
+// Default window: 14 days.
+// =====================================================================================
+
+
+// -------------------------------------------------------------------------------------
+// H1 | sshd -> non-interactive recon burst (id / uname / hostname)
+// ATT&CK (analyst): T1021.004 Remote Services: SSH, T1033 System Owner/User Discovery,
+//                   T1082 System Information Discovery
+// Hypothesis: if SSHole (or any illicit SSH login) hit our Linux estate, sshd spawns a
+//   short non-interactive session that runs id, uname and hostname within minutes
+//   (the post-login pattern Previdian reported on its honeypot).
+// Expected noise: MEDIUM-HIGH. Ansible, config management, monitoring and jump-host
+//   scripts run exactly these commands over SSH. Allow-list by account and source.
+// Note: on BusyBox systems FileName may be "busybox" while the command line starts with
+//   the applet name, so the match is on the command line, not only FileName.
+// -------------------------------------------------------------------------------------
+let lookback = 14d;
+DeviceProcessEvents
+| where Timestamp > ago(lookback)
+| where InitiatingProcessFileName =~ "sshd" or InitiatingProcessParentFileName =~ "sshd"
+| extend Cmd = tolower(ProcessCommandLine)
+| extend Tools = extract_all(@"(?:^|[\s;&|/])(id|uname|hostname)(?:[\s;&|]|$)", Cmd)
+| where array_length(Tools) > 0
+| mv-expand Tool = Tools to typeof(string)
+| summarize ReconTools = make_set(Tool),
+            Commands = make_set(ProcessCommandLine, 20),
+            Accounts = make_set(AccountName, 10),
+            Parents = make_set(InitiatingProcessCommandLine, 10),
+            FirstSeen = min(Timestamp), LastSeen = max(Timestamp)
+    by DeviceId, DeviceName, Window = bin(Timestamp, 5m)
+| where array_length(ReconTools) >= 2
+// | where not(Accounts has_any ("ansible", "svc_monitor"))   // TUNE: your automation accounts
+| order by LastSeen desc
+
+
+// -------------------------------------------------------------------------------------
+// H2a | Inbound SSH to Linux hosts from public IPs (exposure + who is knocking)
+// ATT&CK (analyst): T1190 Exploit Public-Facing Application, T1133 External Remote Services
+// Hypothesis: SSHole needs reachable sshd with password auth on. Internet-facing Linux
+//   SSH listeners are the hunt scope; unusual public sources are the leads.
+// Expected noise: HIGH on internet-facing hosts (constant scanning). Use for scoping and
+//   pivoting from H1/H3 hits, not as a standalone alert.
+// Unverified values: OSPlatform "Linux" and RemoteIPType "Public" are not enumerated on
+//   the Microsoft Learn pages; confirm in the in-portal schema reference.
+// -------------------------------------------------------------------------------------
+let lookback = 14d;
+let LinuxDevices = DeviceInfo
+    | where Timestamp > ago(lookback)
+    | where OSPlatform =~ "Linux"                    // UNVERIFIED value
+    | distinct DeviceId;
+DeviceNetworkEvents
+| where Timestamp > ago(lookback)
+| where DeviceId in (LinuxDevices)
+| where LocalPort == 22
+| where RemoteIPType == "Public"                     // UNVERIFIED value
+| summarize Connections = count(), DistinctSources = dcount(RemoteIP),
+            SampleSources = make_set(RemoteIP, 50), Actions = make_set(ActionType),
+            FirstSeen = min(Timestamp), LastSeen = max(Timestamp)
+    by DeviceId, DeviceName
+| order by DistinctSources desc
+
+
+// -------------------------------------------------------------------------------------
+// H2b | IOC sweep: the single published exploitation source IP
+// Source: Help Net Security / The Hacker News (6 Nov 2026), citing Previdian telemetry.
+// Defanged in notes as 89.116.89[.]18; real string used below so the query works.
+// Expected noise: LOW. A hit = contact with the reported exploitation source.
+// -------------------------------------------------------------------------------------
+let lookback = 14d;
+let ioc = dynamic(["89.116.89.18"]);
+union
+    (DeviceNetworkEvents
+     | where Timestamp > ago(lookback)
+     | where RemoteIP in (ioc)
+     | project Timestamp, DeviceName, Table = "DeviceNetworkEvents", ActionType, RemoteIP,
+               RemotePort, LocalPort, Account = InitiatingProcessAccountName,
+               Process = InitiatingProcessFileName),
+    (DeviceLogonEvents
+     | where Timestamp > ago(lookback)
+     | where RemoteIP in (ioc)
+     | project Timestamp, DeviceName, Table = "DeviceLogonEvents", ActionType, RemoteIP,
+               RemotePort, LocalPort = int(null), Account = AccountName,
+               Process = InitiatingProcessFileName)
+| order by Timestamp desc
+
+
+// -------------------------------------------------------------------------------------
+// H3a | Privilege / persistence follow-on from an SSH session
+// ATT&CK (analyst): T1548 Abuse Elevation Control Mechanism (doas), T1136.001 Create
+//   Account: Local Account, T1098.004 Account Manipulation: SSH Authorized Keys
+// Hypothesis: after a password-less login (e.g. the Alpine cloud-image "alpine" user with
+//   passwordless doas), the attacker escalates with doas, adds a user or plants a key.
+//   Ethiack's guidance: review doas use, new users, changed files and authorized_keys.
+// Expected noise: MEDIUM. Admins legitimately add users/keys; baseline per host.
+// -------------------------------------------------------------------------------------
+let lookback = 14d;
+let acctTools = dynamic(["doas", "adduser", "useradd", "usermod", "chpasswd", "passwd"]);
+DeviceProcessEvents
+| where Timestamp > ago(lookback)
+| extend Cmd = tolower(ProcessCommandLine)
+| where FileName in~ (acctTools)
+     or (FileName =~ "busybox" and Cmd matches regex @"^(\S*/)?(adduser|passwd)\s")
+     or Cmd has "authorized_keys"
+| extend FromSSH = InitiatingProcessFileName =~ "sshd"
+                or InitiatingProcessParentFileName =~ "sshd"
+                or InitiatingProcessCommandLine has "sshd"
+| project Timestamp, DeviceName, AccountName, FileName, ProcessCommandLine,
+          InitiatingProcessFileName, InitiatingProcessCommandLine,
+          InitiatingProcessParentFileName, FromSSH
+| order by FromSSH desc, Timestamp desc
+
+
+// -------------------------------------------------------------------------------------
+// H3b | authorized_keys and doas config file changes
+// ATT&CK (analyst): T1098.004, T1548
+// Expected noise: LOW-MEDIUM (key rotation, provisioning tools).
+// ActionType values for DeviceFileEvents are not listed on the Learn page: they are
+//   projected, not filtered.
+// -------------------------------------------------------------------------------------
+let lookback = 14d;
+DeviceFileEvents
+| where Timestamp > ago(lookback)
+| where FileName =~ "authorized_keys" or FolderPath startswith "/etc/doas"
+| project Timestamp, DeviceName, ActionType, FolderPath, FileName,
+          InitiatingProcessAccountName, InitiatingProcessFileName,
+          InitiatingProcessCommandLine
+| order by Timestamp desc
+
+
+// -------------------------------------------------------------------------------------
+// H0 | Scoping helper: Linux inventory by distribution (find musl / Alpine gaps)
+// Not a hunt: tells you which distributions are onboarded. Alpine hosts missing from this
+// list need syslog review (/var/log/messages) and asset scanning outside Defender.
+// -------------------------------------------------------------------------------------
+DeviceInfo
+| where Timestamp > ago(14d)
+| where OSPlatform =~ "Linux"                        // UNVERIFIED value
+| summarize arg_max(Timestamp, OSDistribution, OSVersionInfo, OnboardingStatus, PublicIP) by DeviceId, DeviceName
+| summarize Devices = count(), SampleDevices = make_set(DeviceName, 20) by OSDistribution, OnboardingStatus
+| order by Devices desc
