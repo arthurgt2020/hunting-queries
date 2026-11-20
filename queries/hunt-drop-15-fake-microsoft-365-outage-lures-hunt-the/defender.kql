@@ -1,0 +1,85 @@
+// HUNT DROP #15 - Fake Microsoft 365 outage lures (builds on Intel Drop #41)
+// Untested queries. Schema checked in this run against docs mirrors for EmailEvents, EmailUrlInfo, UrlClickEvents.
+// Columns marked UNVERIFIED were not confirmed on a loaded page in this run.
+
+// ===== Hunt 1A: outage-themed lure mail delivered (behavioural) =====
+// Hunt Drop #15 | ATT&CK: T1566.002 (Microsoft), T1036 (Microsoft)
+// Hypothesis: If the outage lure reached us, inbound mail has Outage/Strengthen/Restore subjects and Service Health display names from non-Microsoft senders.
+// Expected noise: Genuine third-party status notifications, internal IT test mail; allow-list known senders.
+// NOT TESTED in a live tenant. Test and tune before use. Default window 14 days.
+// NOTE: Timestamp on EmailEvents is the Defender portal column name; the Azure Monitor mirror lists TimeGenerated (UNVERIFIED on an official page this run).
+EmailEvents
+| where Timestamp > ago(14d)
+| where EmailDirection == "Inbound"
+| where Subject matches regex @"(?i)^\s*(\[External\]|\*EXTERNAL\*)?\s*(Outage|Strengthen|Restore)\s*[-–—]\s*\S+"
+    or SenderDisplayName matches regex @"(?i)^[A-Z0-9]{2,5}\s+(Outage Notification|Service Health)$"
+| where SenderFromDomain !endswith "microsoft.com"
+| summarize Msgs=count(), Recipients=dcount(RecipientEmailAddress), FirstSeen=min(Timestamp), LastSeen=max(Timestamp),
+    Actions=make_set(DeliveryAction, 5), Locations=make_set(DeliveryLocation, 5)
+    by SenderFromDomain, SenderMailFromDomain, SenderDisplayName
+| order by Msgs desc
+
+// ===== Hunt 1B: who clicked a lure mail (behavioural, survives domain rotation) =====
+// Hunt Drop #15 | ATT&CK: T1204.001 (Microsoft)
+// Hypothesis: Users who received a lure message and clicked a link in it are the priority for credential reset and sign-in review.
+// Expected noise: Legitimate service-health mails clicked by admins; review Url/UrlChain.
+// NOT TESTED in a live tenant. Test and tune before use. Default window 14 days.
+let lure = EmailEvents
+| where Timestamp > ago(14d) and EmailDirection == "Inbound"
+| where Subject matches regex @"(?i)^\s*(\[External\]|\*EXTERNAL\*)?\s*(Outage|Strengthen|Restore)\s*[-–—]\s*\S+"
+    or SenderDisplayName matches regex @"(?i)^[A-Z0-9]{2,5}\s+(Outage Notification|Service Health)$"
+| where SenderFromDomain !endswith "microsoft.com"
+| project NetworkMessageId, RecipientEmailAddress, SenderFromDomain, SenderDisplayName, Subject;
+lure
+| join kind=inner (
+    UrlClickEvents
+    | where Timestamp > ago(14d)
+    | project NetworkMessageId, ClickTime=Timestamp, ActionType, IsClickedThrough, Url, UrlChain, AccountUpn
+  ) on NetworkMessageId
+| project ClickTime, AccountUpn, RecipientEmailAddress, SenderFromDomain, ActionType, IsClickedThrough, Url, UrlChain
+| order by ClickTime desc
+
+// ===== Hunt 2: IOC sweep - published lure infrastructure (Microsoft, 16 Nov 2026) =====
+// Hunt Drop #15 | ATT&CK: T1566.002, T1204.001 (Microsoft)
+// Hypothesis: Mail or clicks touching the published sender, tracking and destination domains.
+// Expected noise: sendgrid.net is shared email infrastructure: do NOT block or alert on the parent domain; the per-tenant ct.sendgrid.net hosts are listed by Microsoft but are shared.
+// NOT TESTED in a live tenant. Test and tune before use. Default window 14 days.
+let senderDomains = dynamic(["moments-notice.com","planetmaison.com","newbooker.com"]);
+let lureUrlParts = dynamic(["reallifeaccounting.com","outagerestored.sbs","outagefixed.sbs","themelist0.html","/topics_pxyk/"]);
+union
+( EmailEvents
+  | where Timestamp > ago(14d)
+  | where SenderFromDomain in~ (senderDomains) or SenderMailFromDomain has_any (senderDomains)
+  | project Timestamp, Source="EmailEvents", Who=RecipientEmailAddress, Detail=strcat(SenderFromDomain, " | ", Subject), NetworkMessageId ),
+( UrlClickEvents
+  | where Timestamp > ago(14d)
+  | where Url has_any (lureUrlParts) or UrlChain has_any (lureUrlParts)
+  | project Timestamp, Source="UrlClickEvents", Who=AccountUpn, Detail=Url, NetworkMessageId )
+| order by Timestamp desc
+
+// ===== Hunt 3: post-click account activity for clicked users (ANALYST mapping; Microsoft lists these as investigation targets, not observed behaviour) =====
+// Hunt Drop #15 | ATT&CK: T1078.004 (analyst), T1114.003 (analyst)
+// Hypothesis: If a clicker entered credentials, we may see new-location sign-ins and inbox/forwarding rule changes.
+// Expected noise: Travel, VPN changes, legitimate rule creation; scope to clicked users only.
+// NOT TESTED in a live tenant. Test and tune before use. Default window 14 days.
+// UNVERIFIED SCHEMA: EntraIdSignInEvents (AccountUpn, ErrorCode, IPAddress, Country, Application) and
+// CloudAppEvents (ActionType, RawEventData) were NOT confirmed on a loaded schema page in this run (learn.microsoft.com not reachable). Verify before use.
+let clickedUsers = toscalar(
+    EmailEvents
+    | where Timestamp > ago(14d) and EmailDirection == "Inbound"
+    | where Subject matches regex @"(?i)^\s*(\[External\]|\*EXTERNAL\*)?\s*(Outage|Strengthen|Restore)\s*[-–—]\s*\S+"
+    | project NetworkMessageId
+    | join kind=inner (UrlClickEvents | where Timestamp > ago(14d)) on NetworkMessageId
+    | summarize make_set(AccountUpn));
+EntraIdSignInEvents   // UNVERIFIED
+| where Timestamp > ago(7d)
+| where AccountUpn in~ (clickedUsers)
+| where ErrorCode == 0
+| summarize SignIns=count(), IPs=make_set(IPAddress, 10), Countries=make_set(Country, 10) by AccountUpn, Application
+| order by SignIns desc
+;
+CloudAppEvents   // UNVERIFIED
+| where Timestamp > ago(7d)
+| where ActionType in~ ("New-InboxRule", "Set-InboxRule", "UpdateInboxRules")
+| where tostring(RawEventData) has_any (clickedUsers)
+| project Timestamp, ActionType, AccountObjectId, IPAddress, RawEventData

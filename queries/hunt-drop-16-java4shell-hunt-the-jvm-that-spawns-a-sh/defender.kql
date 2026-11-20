@@ -1,0 +1,63 @@
+// HUNT DROP #16 - Java4Shell CVE-2026-114938 (builds on Intel Drop #43)
+// UNTESTED in a live tenant. Test and tune before use. Default window 14 days.
+// ATT&CK: none given by the sources; all IDs below are ANALYST mappings.
+// Schema checked in this run (learn.microsoft.com en-us): DeviceProcessEvents, DeviceNetworkEvents, DeviceFileEvents, DeviceTvmSoftwareInventory.
+// Note: the learn.microsoft.com pages do not state Linux support for these tables; confirm Defender for Endpoint on Linux coverage for your Java hosts.
+
+// ===== Hunt 1: Java server process spawns a shell or download tool (core behaviour) =====
+// Hunt Drop #16 | ATT&CK: T1190, T1059.004, T1059.001, T1105 (analyst)
+// Hypothesis: after exploitation, a Java server process runs a shell, scripting host or download tool (SentinelOne and Qualys both list this as a signal).
+// Expected noise: HIGH on CI/build servers (Jenkins, Maven, Gradle) and some Atlassian apps; allow-list by InitiatingProcessCommandLine and path.
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where InitiatingProcessFileName in~ ("java","java.exe","javaw.exe")
+| where FileName in~ ("sh","bash","dash","zsh","ash","busybox","python","python3","perl","php","ruby","nc","ncat","socat","curl","wget",
+    "cmd.exe","powershell.exe","pwsh.exe","wscript.exe","cscript.exe","mshta.exe","certutil.exe","bitsadmin.exe")
+| summarize Execs=count(), Cmds=make_set(ProcessCommandLine, 5), FirstSeen=min(Timestamp), LastSeen=max(Timestamp)
+    by DeviceName, InitiatingProcessCommandLine, InitiatingProcessAccountName, FileName
+| order by Execs desc
+
+// ===== Hunt 2: new script / web-shell style files written by a Java process =====
+// Hunt Drop #16 | ATT&CK: T1505.003 (analyst; SentinelOne lists JSP web shells and second-stage binaries as post-exploitation files)
+// Hypothesis: the exploited JVM writes .jsp/.jspx/script/binary files.
+// Expected noise: HIGH (plugin installs, deployments, temp files). Tune with FolderPath allow-lists.
+DeviceFileEvents
+| where Timestamp > ago(14d)
+| where InitiatingProcessFileName in~ ("java","java.exe","javaw.exe")
+| where FileName matches regex @"(?i)\.(jsp|jspx|sh|ps1|exe|dll)$"
+| project Timestamp, DeviceName, ActionType, FolderPath, FileName, InitiatingProcessCommandLine, InitiatingProcessAccountName
+| order by Timestamp desc
+
+// ===== Hunt 3: JVM crash artefacts (attempt indicator, not proof) =====
+// Hunt Drop #16 | ATT&CK: T1190 (analyst)
+// Hypothesis: failed or unstable exploitation crashes the JVM and leaves hs_err_pid files (security.com, Qualys: unexpected crashes/restarts).
+// Expected noise: any ordinary JVM crash; look for clusters on internet-facing hosts.
+DeviceFileEvents
+| where Timestamp > ago(14d)
+| where FileName startswith "hs_err_pid"
+| summarize Files=count(), FirstSeen=min(Timestamp), LastSeen=max(Timestamp) by DeviceName, FolderPath, InitiatingProcessCommandLine
+| order by Files desc
+
+// ===== Hunt 4: exposure scoping - internet-facing Java with no visible mitigation flag =====
+// Hunt Drop #16 | ATT&CK: T1190 (analyst) | exposure scoping, not detection
+// Hypothesis: Java servers that accept public connections and show neither mitigation flag are the patch/mitigate-first list.
+// Caveats: flags may be set via JAVA_TOOL_OPTIONS or option files not visible in the command line; the CPU must also support AVX-512 VBMI (check /proc/cpuinfo, not visible here).
+// ActionType "InboundConnectionAccepted" is not listed on the official page (values are not documented there); it appears in a community Java4Shell query (screenshot of a LinkedIn post) - verify in your tenant.
+// RemoteIPType "FourToSixMapping" is a documented example value; IPv4-mapped IPv6 clients can show it.
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where ActionType == "InboundConnectionAccepted"
+| where InitiatingProcessFileName in~ ("java","java.exe","javaw.exe")
+| where RemoteIPType in ("Public","FourToSixMapping")
+| extend MitigationFlag = iff(InitiatingProcessCommandLine contains "-XX:-UseBASE64Intrinsics" or InitiatingProcessCommandLine contains "-XX:UseAVX=2", "flag-present", "NO-FLAG-VISIBLE")
+| summarize Conns=count(), RemoteIPs=dcount(RemoteIP), LastSeen=max(Timestamp) by DeviceName, LocalPort, MitigationFlag, InitiatingProcessFolderPath
+| order by MitigationFlag asc, Conns desc
+
+// ===== Hunt 5: Java runtime inventory (match against vendor fixed builds) =====
+// Hunt Drop #16 | exposure scoping
+// Fixed builds per Qualys / security.com: 17.0.21.1, 21.0.13.1, 25.0.5.1, 27.0.1.1 (Oracle Java SE 8 -perf: 8u513-perf). Vendor build strings differ (Corretto, Temurin, etc.): match per vendor advisory.
+// Affected only on x86-64 with AVX-512 VBMI; ARM64 not affected.
+DeviceTvmSoftwareInventory
+| where SoftwareName has_any ("jdk","jre","java","openjdk","temurin","corretto","zulu","liberica","sapmachine")
+| project DeviceName, OSPlatform, OSArchitecture, SoftwareVendor, SoftwareName, SoftwareVersion
+| order by SoftwareVendor asc, SoftwareName asc, SoftwareVersion asc

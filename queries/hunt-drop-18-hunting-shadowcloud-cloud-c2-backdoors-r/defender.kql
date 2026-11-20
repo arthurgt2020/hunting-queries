@@ -1,0 +1,52 @@
+// ===== Hunt Drop #18 | Defender XDR Advanced Hunting (KQL) =====
+// Builds on Intel Drop #47 (Operation ShadowCloud: GitDoor / GraphDoor). UNTESTED in a live tenant: test and tune before use.
+// Window: 14 days. Analyst-mapped ATT&CK unless the source states it (Kaspersky sources give no ATT&CK IDs).
+
+// ---- H1 | T1219, T1105 | Hypothesis: a MeshCentral agent drops a legit EXE + rogue DLL + encrypted payload (config.ini) into a writable folder
+// Expected noise: legitimate MeshCentral admin/software pushes. Tune: allow-list your own Mesh server's tooling.
+DeviceFileEvents
+| where Timestamp > ago(14d)
+| where ActionType == "FileCreated"
+| where InitiatingProcessFileName has "mesh"   // analyst assumption: agent binary name contains "mesh"
+| where FileName endswith ".exe" or FileName endswith ".dll" or FileName =~ "config.ini"
+| where FolderPath !startswith @"C:\Windows\" and FolderPath !startswith @"C:\Program Files"
+| project Timestamp, DeviceName, InitiatingProcessFileName, InitiatingProcessFolderPath, FileName, FolderPath
+| order by Timestamp desc
+
+// ---- H2 | T1574.002 (analyst) | Hypothesis: named loader EXEs load named rogue DLLs from outside Program Files/Windows
+// Expected noise: real Sandboxie, Python 3.9 apps, CEF apps (libcef.dll), ZoomIt. Tune: allow-list by path + signer.
+let loaders = dynamic(["start.exe","pythonw.exe","zoomit.exe"]);
+let rogueDlls = dynamic(["jli.dll","sbiedll.dll","python39.dll","winmm.dll","libcef.dll"]);
+DeviceImageLoadEvents
+| where Timestamp > ago(14d)
+| where tolower(FileName) in (rogueDlls)
+| where tolower(InitiatingProcessFileName) in (loaders)
+| where FolderPath !startswith @"C:\Windows\" and FolderPath !startswith @"C:\Program Files"
+| project Timestamp, DeviceName, InitiatingProcessFileName, InitiatingProcessFolderPath, InitiatingProcessCommandLine, FileName, FolderPath
+| order by Timestamp desc
+
+// ---- H3 | T1102, T1071.001 (analyst) | Hypothesis: those loaders talk to GitHub / SharePoint / Microsoft sign-in / Ably
+// Expected noise: Python scripts using GitHub. Tune: allow-list known dev hosts. "ably" match is an analyst assumption.
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where tolower(InitiatingProcessFileName) in ("start.exe","pythonw.exe","zoomit.exe")
+| where InitiatingProcessFolderPath !startswith @"C:\Windows\" and InitiatingProcessFolderPath !startswith @"C:\Program Files"
+| where RemoteUrl has_any ("api.github.com","githubusercontent.com","sharepoint.com","login.microsoftonline.com","ably")
+| summarize Hits=count(), FirstSeen=min(Timestamp), LastSeen=max(Timestamp) by DeviceName, InitiatingProcessFileName, InitiatingProcessFolderPath, RemoteUrl
+| order by Hits desc
+
+// ---- H3b | IOC sweep (published by THN): ShadowCloud MeshCentral C2 host 27.102.66.162:443 (agent.ashx)
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where RemoteIP == "27.102.66.162"
+| project Timestamp, DeviceName, InitiatingProcessFileName, InitiatingProcessFolderPath, RemoteIP, RemotePort, RemoteUrl
+
+// ---- H4 | T1056.001 (analyst) | Hypothesis: keylog / staging artefacts named in the reporting
+// Expected noise: low (logs.dat under SystemCertificates\Cache is unusual). Intel_Log path per THN/Gridinsoft.
+DeviceFileEvents
+| where Timestamp > ago(14d)
+| where (FileName =~ "logs.dat" and FolderPath has @"\Microsoft\SystemCertificates\Cache")
+    or FolderPath has @"\Intel_Log"
+| project Timestamp, DeviceName, ActionType, InitiatingProcessFileName, InitiatingProcessFolderPath, FileName, FolderPath
+
+// Promotion note: after tuning, H2 (loader+rogue DLL outside standard paths) and H3b could become a Defender custom detection, threshold: any single hit on H3b, or H2 on >=1 device with unsigned/unknown loader folder.
