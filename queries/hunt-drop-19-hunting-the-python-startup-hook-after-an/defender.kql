@@ -1,0 +1,66 @@
+// ===== Hunt Drop #19 | MONAI Label / Cairn AI-agent zero-day (builds on Intel Drop #49) =====
+// UNTESTED in a live tenant. Test and tune before any use. Window: last 14 days.
+// Telemetry: Defender for Endpoint (Linux sensor for Linux research/GPU hosts).
+// Schema checked against Microsoft Learn: DeviceFileEvents, DeviceProcessEvents, DeviceNetworkEvents.
+
+// ---- H1 Q1: Python startup hook written to a package path -----------------------------
+// Hunt: MONAI Label startup hook | Hunt Drop #19 | ATT&CK: T1546.018 (analyst mapping), T1190 (source-aligned)
+// Hypothesis: path traversal on /datastore/image|label writes sitecustomize.py (per CSA note relaying Amazon).
+// Expected noise: pip/conda/OS package installs, legitimate site customisation, venv builds.
+DeviceFileEvents
+| where Timestamp > ago(14d)
+| where FileName in~ ("sitecustomize.py", "usercustomize.py") or FileName endswith ".pth"
+| where FolderPath has_any ("site-packages", "dist-packages")
+| where InitiatingProcessFileName !in~ ("pip", "pip3", "dpkg", "apt", "apt-get", "rpm", "yum", "dnf", "conda", "mamba")
+| project Timestamp, DeviceName, FolderPath, FileName, InitiatingProcessFileName,
+          InitiatingProcessCommandLine, InitiatingProcessAccountName
+| order by Timestamp desc
+
+// ---- H1 Q2: any MONAI Label host (exposure scoping) -----------------------------------
+// Hunt: MONAI Label server inventory | Hunt Drop #19 | ATT&CK: T1190 | scoping, not malicious by itself
+// Hypothesis: you cannot assess exposure until you know which hosts run monailabel.
+// Expected noise: none (inventory). Check auth setting (MONAI_LABEL_AUTH_ENABLE) and reachability separately.
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where ProcessCommandLine has "monailabel" or InitiatingProcessCommandLine has "monailabel"
+| summarize Starts = count(), LastSeen = max(Timestamp), Users = make_set(AccountName, 5)
+          by DeviceName
+| order by LastSeen desc
+
+// ---- H2 Q3: Python spawning a shell with reverse-shell idioms --------------------------
+// Hunt: python-to-shell | Hunt Drop #19 | ATT&CK: T1059.004 (analyst mapping)
+// Hypothesis: a training API call spawns a new Python process that becomes a (root) reverse shell.
+// Expected noise: admin scripts using subprocess with shells, Jupyter terminals, conda activate scripts.
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where InitiatingProcessFileName startswith "python"
+| where FileName in~ ("sh", "bash", "dash", "zsh")
+| where ProcessCommandLine has_any (" -i", "/dev/tcp", "socat", "ncat", "pty.spawn")
+| extend RunAsRoot = (AccountName == "root")
+| project Timestamp, DeviceName, AccountName, RunAsRoot, FileName, ProcessCommandLine,
+          InitiatingProcessCommandLine
+| order by RunAsRoot desc, Timestamp desc
+
+// ---- H2 Q4: Python egress to public IPs on unusual ports -------------------------------
+// Hunt: rare python egress | Hunt Drop #19 | ATT&CK: T1071 (analyst mapping)
+// Hypothesis: a reverse shell or proxy tunnel shows as python connecting out to a rare public IP.
+// Expected noise: package downloads, ML dataset pulls, cloud SDK traffic on custom ports. Tune with allow-lists.
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where InitiatingProcessFileName startswith "python"
+| where ipv4_is_private(RemoteIP) == false
+| where RemotePort !in (80, 443, 53)
+| summarize Conns = count(), FirstSeen = min(Timestamp), LastSeen = max(Timestamp)
+          by DeviceName, InitiatingProcessAccountName, RemoteIP, RemotePort
+| where Conns >= 3
+| order by Conns desc
+
+// ---- IOC sweep: source IPs published for 8-10 Sep 2026 (CSA note relaying Amazon) -----------
+// Hunt: Cairn source-IP sweep | Hunt Drop #19 | ATT&CK: T1190
+// Expected noise: low; indicators are 2+ months old and may have rotated.
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where RemoteIP in ("142.4.98.145", "142.4.107.34")
+| project Timestamp, DeviceName, ActionType, RemoteIP, RemotePort, InitiatingProcessFileName,
+          InitiatingProcessCommandLine
+// Note: 14d will not reach September; extend the window to your retention limit for the IOC sweep.

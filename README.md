@@ -6,6 +6,7 @@ These queries are untested in your environment. Treat them as hunts and tune the
 
 | Drop | Title | ATT&CK | KQL | CQL |
 |---|---|---|---|---|
+| 19 | [Hunting the Python startup hook after an AI-agent zero-day](queries/hunt-drop-19-hunting-the-python-startup-hook-after-an/) | T1546.018, T1059.004, T1071, T1190 | yes | yes |
 | 18 | [Hunting ShadowCloud: cloud-C2 backdoors riding MeshCentral](queries/hunt-drop-18-hunting-shadowcloud-cloud-c2-backdoors-r/) | T1219, T1105, T1574.002, T1102, T1056.001 | yes | yes |
 | 17 | [nginx2root: hunt the worker that runs commands](queries/hunt-drop-17-nginx2root-hunt-the-worker-that-runs-com/) | T1190, T1059.004, T1105, T1068 | yes | yes |
 | 16 | [Java4Shell: hunt the JVM that spawns a shell](queries/hunt-drop-16-java4shell-hunt-the-jvm-that-spawns-a-sh/) | T1190, T1059.004, T1059.001, T1105, T1505.003 | yes | yes |
@@ -44,9 +45,9 @@ These queries are untested in your environment. Treat them as hunts and tune the
 - **T1056.001**: [Hunting ShadowCloud: cloud-C2 backdoors riding MeshCentral](queries/hunt-drop-18-hunting-shadowcloud-cloud-c2-backdoors-r/)
 - **T1059**: [PHP2Shell: hunt PHP workers gone rogue](queries/hunt-drop-02-php2shell/)
 - **T1059.001**: [ROMULUS ClickFix: hunt the paste-to-loader chain](queries/hunt-drop-01-romulus-clickfix/), [Fake "IT Support" in Teams](queries/hunt-drop-06-teams-fake-it-support/), [Edge-to-Domain: Hunting the k0t Post-VPN Playbook](queries/hunt-drop-10-edge-to-domain-k0t/), [Hunting Operation Snowball: AI-run relays and shells](queries/hunt-drop-12-operation-snowball/), [Qlik Sense to Reverse Shell: Hunting the Scheduler Chain](queries/hunt-drop-13-qlik-sense-scheduler/), [ARTEX: Hunting the AI-Run Intrusion Chain](queries/hunt-drop-14-artex-ai-run-intrusion/), [Java4Shell: hunt the JVM that spawns a shell](queries/hunt-drop-16-java4shell-hunt-the-jvm-that-spawns-a-sh/)
-- **T1059.004**: [PHP2Shell: hunt PHP workers gone rogue](queries/hunt-drop-02-php2shell/), [Oracle EBS: hunting the TCF servlet RCE](queries/hunt-drop-07-oracle-ebs-tcf-rce/), [Java4Shell: hunt the JVM that spawns a shell](queries/hunt-drop-16-java4shell-hunt-the-jvm-that-spawns-a-sh/), [nginx2root: hunt the worker that runs commands](queries/hunt-drop-17-nginx2root-hunt-the-worker-that-runs-com/)
+- **T1059.004**: [PHP2Shell: hunt PHP workers gone rogue](queries/hunt-drop-02-php2shell/), [Oracle EBS: hunting the TCF servlet RCE](queries/hunt-drop-07-oracle-ebs-tcf-rce/), [Java4Shell: hunt the JVM that spawns a shell](queries/hunt-drop-16-java4shell-hunt-the-jvm-that-spawns-a-sh/), [nginx2root: hunt the worker that runs commands](queries/hunt-drop-17-nginx2root-hunt-the-worker-that-runs-com/), [Hunting the Python startup hook after an AI-agent zero-day](queries/hunt-drop-19-hunting-the-python-startup-hook-after-an/)
 - **T1068**: [nginx2root: hunt the worker that runs commands](queries/hunt-drop-17-nginx2root-hunt-the-worker-that-runs-com/)
-- **T1071**: [PHP2Shell: hunt PHP workers gone rogue](queries/hunt-drop-02-php2shell/)
+- **T1071**: [PHP2Shell: hunt PHP workers gone rogue](queries/hunt-drop-02-php2shell/), [Hunting the Python startup hook after an AI-agent zero-day](queries/hunt-drop-19-hunting-the-python-startup-hook-after-an/)
 - **T1071.001**: [Oracle EBS: hunting the TCF servlet RCE](queries/hunt-drop-07-oracle-ebs-tcf-rce/), [Trojanised Claude Code extension: hunt the reverse SSH backdoor](queries/hunt-drop-08-claude-code-extension/), [ARTEX: Hunting the AI-Run Intrusion Chain](queries/hunt-drop-14-artex-ai-run-intrusion/)
 - **T1078.004**: [When your MSP's app becomes the attacker](queries/hunt-drop-03-storm-0940-app-abuse/), [LLMJacking: find the hijacked AI before the bill does](queries/hunt-drop-09-llmjacking/), [Fake Microsoft 365 outage lures: hunt the click, not the domain](queries/hunt-drop-15-fake-microsoft-365-outage-lures-hunt-the/)
 - **T1082**: [Hunting the LiteLLM 1.107.0 startup-hook stealer](queries/hunt-drop-05-litellm-startup-hook/), [Oracle EBS: hunting the TCF servlet RCE](queries/hunt-drop-07-oracle-ebs-tcf-rce/), [SSHole: Hunting Root Logins That Skipped the Password](queries/hunt-drop-11-sshole-root-logins/)
@@ -64,7 +65,7 @@ These queries are untested in your environment. Treat them as hunts and tune the
 - **T1133**: [SSHole: Hunting Root Logins That Skipped the Password](queries/hunt-drop-11-sshole-root-logins/)
 - **T1136.001**: [SSHole: Hunting Root Logins That Skipped the Password](queries/hunt-drop-11-sshole-root-logins/)
 - **T1136.003**: [LLMJacking: find the hijacked AI before the bill does](queries/hunt-drop-09-llmjacking/)
-- **T1190**: [Oracle EBS: hunting the TCF servlet RCE](queries/hunt-drop-07-oracle-ebs-tcf-rce/), [SSHole: Hunting Root Logins That Skipped the Password](queries/hunt-drop-11-sshole-root-logins/), [Qlik Sense to Reverse Shell: Hunting the Scheduler Chain](queries/hunt-drop-13-qlik-sense-scheduler/), [Java4Shell: hunt the JVM that spawns a shell](queries/hunt-drop-16-java4shell-hunt-the-jvm-that-spawns-a-sh/), [nginx2root: hunt the worker that runs commands](queries/hunt-drop-17-nginx2root-hunt-the-worker-that-runs-com/)
+- **T1190**: [Oracle EBS: hunting the TCF servlet RCE](queries/hunt-drop-07-oracle-ebs-tcf-rce/), [SSHole: Hunting Root Logins That Skipped the Password](queries/hunt-drop-11-sshole-root-logins/), [Qlik Sense to Reverse Shell: Hunting the Scheduler Chain](queries/hunt-drop-13-qlik-sense-scheduler/), [Java4Shell: hunt the JVM that spawns a shell](queries/hunt-drop-16-java4shell-hunt-the-jvm-that-spawns-a-sh/), [nginx2root: hunt the worker that runs commands](queries/hunt-drop-17-nginx2root-hunt-the-worker-that-runs-com/), [Hunting the Python startup hook after an AI-agent zero-day](queries/hunt-drop-19-hunting-the-python-startup-hook-after-an/)
 - **T1195**: [When your MSP's app becomes the attacker](queries/hunt-drop-03-storm-0940-app-abuse/)
 - **T1195.001**: [Hunting the LiteLLM 1.107.0 startup-hook stealer](queries/hunt-drop-05-litellm-startup-hook/)
 - **T1199**: [When your MSP's app becomes the attacker](queries/hunt-drop-03-storm-0940-app-abuse/)
@@ -79,7 +80,7 @@ These queries are untested in your environment. Treat them as hunts and tune the
 - **T1543.001**: [Trojanised Claude Code extension: hunt the reverse SSH backdoor](queries/hunt-drop-08-claude-code-extension/)
 - **T1543.002**: [Hunting Operation Snowball: AI-run relays and shells](queries/hunt-drop-12-operation-snowball/)
 - **T1543.003**: [Hiding in plain System32](queries/hunt-drop-04-lazarus-flashhole/), [Qlik Sense to Reverse Shell: Hunting the Scheduler Chain](queries/hunt-drop-13-qlik-sense-scheduler/)
-- **T1546.018**: [Hunting the LiteLLM 1.107.0 startup-hook stealer](queries/hunt-drop-05-litellm-startup-hook/)
+- **T1546.018**: [Hunting the LiteLLM 1.107.0 startup-hook stealer](queries/hunt-drop-05-litellm-startup-hook/), [Hunting the Python startup hook after an AI-agent zero-day](queries/hunt-drop-19-hunting-the-python-startup-hook-after-an/)
 - **T1547.001**: [Trojanised Claude Code extension: hunt the reverse SSH backdoor](queries/hunt-drop-08-claude-code-extension/)
 - **T1548**: [SSHole: Hunting Root Logins That Skipped the Password](queries/hunt-drop-11-sshole-root-logins/)
 - **T1548.003**: [Hunting Operation Snowball: AI-run relays and shells](queries/hunt-drop-12-operation-snowball/)
