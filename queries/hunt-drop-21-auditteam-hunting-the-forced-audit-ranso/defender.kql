@@ -1,0 +1,54 @@
+// =====================================================================
+// HUNT DROP #21 - AuditTeam / OpsAgent "forced audit" ransomware (builds on Intel Drop #46)
+// UNTESTED in a live tenant. Test and tune before use. Window: 14 days (Timestamp > ago(14d)).
+// ATT&CK mappings are ANALYST mappings: the Kaspersky release gives no ATT&CK IDs.
+// =====================================================================
+
+// ---- H1: signed driver installed to kill security tools ----
+// Hypothesis: OpsAgent add-on installs a signed AV driver (GridinSoft names kvcore.sys, Beijing Jiangmin) and kills ~220 security/backup/DB processes.
+// ATT&CK: T1543.003, T1562.001 (analyst). Expected noise: legitimate AV/EDR/backup driver installers, imaging tools. Allow-list by signer/parent/path.
+// H1a - .sys written outside driver locations by a non-system, non-Program Files process
+DeviceFileEvents
+| where Timestamp > ago(14d)
+| where FileName endswith ".sys"
+| where not(FolderPath startswith @"C:\Windows\System32\drivers" or FolderPath startswith @"C:\Windows\System32\DriverStore" or FolderPath startswith @"C:\Windows\WinSxS")
+| where not(InitiatingProcessFolderPath startswith @"C:\Windows\" or InitiatingProcessFolderPath startswith @"C:\Program Files")
+| project Timestamp, DeviceName, FileName, FolderPath, InitiatingProcessFileName, InitiatingProcessFolderPath, InitiatingProcessCommandLine
+
+// H1b - kernel-driver service created from the command line
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where FileName =~ "sc.exe" and ProcessCommandLine has "create" and ProcessCommandLine has_any ("type= kernel","type=kernel","type= kernel ")
+| project Timestamp, DeviceName, AccountName, ProcessCommandLine, InitiatingProcessFileName, InitiatingProcessFolderPath
+
+// H1c - IOC-style sweep for the secondary-source driver name (GridinSoft lead, not primary)
+DeviceFileEvents
+| where Timestamp > ago(14d)
+| where FileName =~ "kvcore.sys"
+| project Timestamp, DeviceName, FolderPath, InitiatingProcessFileName, InitiatingProcessCommandLine
+
+// ---- H2: pre-encryption impact (shadow copies, backup/DB service stops) ----
+// ATT&CK: T1490, T1489 (analyst). Expected noise: backup software maintenance, DBA patching windows. Tune: allow-list by parent and admin account; keep the Hits threshold.
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where ((FileName in~ ("vssadmin.exe","wbadmin.exe","bcdedit.exe") or (FileName =~ "wmic.exe" and ProcessCommandLine has "shadowcopy"))
+    and ProcessCommandLine has_any ("delete shadows","delete catalog","delete backup","shadowcopy delete","recoveryenabled no"))
+  or (FileName in~ ("net.exe","net1.exe","sc.exe") and ProcessCommandLine has " stop "
+    and ProcessCommandLine has_any ("sql","oracle","veeam","backup","postgres","mysql"))
+| summarize Hits=count(), Cmds=make_set(ProcessCommandLine,5), Parents=make_set(InitiatingProcessFileName,5) by DeviceName, bin(Timestamp,15m)
+| where Hits >= 3
+
+// ---- H3: C2 address lookup via GitHub / CloudFront by a non-browser process ----
+// ATT&CK: T1102, T1071.001 (analyst). Kaspersky: C2 address fetched from a public GitHub repo; GridinSoft: later traffic via CloudFront subdomains.
+// Expected noise: developer tools, updaters, CI agents. Tune: allow-list by signer/folder; rank by rarity per device.
+let browsers = dynamic(["chrome.exe","msedge.exe","firefox.exe","brave.exe","iexplore.exe","opera.exe"]);
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where ActionType == "ConnectionSuccess"
+| where RemoteUrl has_any ("raw.githubusercontent.com","api.github.com") or RemoteUrl endswith ".cloudfront.net"
+| where InitiatingProcessFileName !in~ (browsers)
+| where not(InitiatingProcessFolderPath startswith @"C:\Program Files" or InitiatingProcessFolderPath startswith @"C:\Windows\")
+| summarize Conns=count(), Urls=make_set(RemoteUrl,5), First=min(Timestamp), Last=max(Timestamp) by DeviceName, InitiatingProcessFileName, InitiatingProcessFolderPath
+| order by Conns desc
+
+// Proactive note (hunting, not detection): once tuned, H2 (Hits >= 3 in 15 min outside backup/DBA parents) could be promoted to a Defender custom detection.
