@@ -1,0 +1,45 @@
+// HUNT: Cacti 4HTTP2SHELL - web worker -> shell / network tool   | Hunt Drop #22
+// ATT&CK: T1190, T1059.004 (analyst mapping)
+// Hypothesis: guest-session exploit ends in PHP popen(); commands run as a child of the web worker.
+// Expected noise: Cacti data-input scripts legitimately run via sh; allow-list known commands.
+// UNTESTED in a live tenant: test and tune before use. Window: 14 days.
+let WebWorkers = dynamic(["php","php-fpm","php-fpm7.4","php-fpm8.1","php-fpm8.2","php-fpm8.3","php-cgi","apache2","httpd","nginx"]);
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where InitiatingProcessFileName in~ (WebWorkers)
+| where FileName in~ ("sh","bash","dash","curl","wget","nc","ncat")
+| where ProcessCommandLine has_any ("curl","wget","/dev/tcp","ncat","base64","chmod","whoami","uname","/dev/shm","config.php","bash -i")
+| project Timestamp, DeviceName, AccountName, InitiatingProcessFileName, InitiatingProcessCommandLine, FileName, ProcessCommandLine
+| order by Timestamp desc
+
+// HUNT: new script files in Cacti paths written by the web account   | Hunt Drop #22
+// ATT&CK: T1505.003 (analyst mapping; source says a web shell "may be written")
+// Expected noise: Cacti upgrades/plugin installs by an admin or package manager.
+// UNTESTED. ActionType values FileCreated/FileModified not enumerated on the Learn page (UNVERIFIED).
+DeviceFileEvents
+| where Timestamp > ago(14d)
+| where ActionType in ("FileCreated","FileModified")
+| where FolderPath has "cacti"
+| where FileName matches regex @"(?i)\.(php[0-9]?|phtml|phar|sh)$"
+| where InitiatingProcessAccountName in~ ("www-data","apache","nginx","www")
+| project Timestamp, DeviceName, FolderPath, FileName, InitiatingProcessFileName, InitiatingProcessCommandLine, InitiatingProcessAccountName
+| order by Timestamp desc
+
+// HUNT: web-account egress from shells / transfer tools   | Hunt Drop #22
+// ATT&CK: T1105, T1071 (analyst mapping)
+// Expected noise: legitimate update checks by curl/wget from cron-like web jobs.
+// UNTESTED. ActionType "ConnectionSuccess" not enumerated on the Learn page (UNVERIFIED). IPv6 peers are not matched (ipv4_is_private is null for IPv6).
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where ActionType == "ConnectionSuccess"
+| where InitiatingProcessAccountName in~ ("www-data","apache","nginx","www")
+| where InitiatingProcessFileName in~ ("sh","bash","dash","curl","wget","nc","ncat","python3","perl")
+| where ipv4_is_private(RemoteIP) == false
+| summarize Conns = count(), Peers = make_set(RemoteIP, 10), Ports = make_set(RemotePort, 10) by DeviceName, InitiatingProcessFileName, InitiatingProcessCommandLine
+| order by Conns desc
+
+// SCOPING: which hosts run Cacti?   | Hunt Drop #22
+// UNTESTED. Column names DeviceName/SoftwareName/SoftwareVersion on DeviceTvmSoftwareInventory NOT re-verified this run (table name confirmed only). Tarball installs will not appear.
+DeviceTvmSoftwareInventory
+| where SoftwareName has "cacti"
+| project DeviceName, SoftwareName, SoftwareVersion
