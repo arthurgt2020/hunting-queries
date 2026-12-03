@@ -1,0 +1,79 @@
+// HUNT DROP #23 | TrojanPony renamed signed updater / fake AI skills | builds on Intel Drop #56
+// UNTESTED in a live tenant: test and tune before any production use. Window: 14 days.
+
+// ===== Q1  Side-load: libcurl.dll loaded by a process running from an agent skills/plugins folder =====
+// ATT&CK: T1574.002 DLL Side-Loading, T1036.005 Match Legitimate Name (analyst mapping; source lists none)
+// Hypothesis: a validly signed Notepad++ updater (GUP.exe, renamed) is launched from ~/.claude/skills or ~/.claude/plugins and loads a rogue libcurl.dll from its own folder.
+// Expected noise: legitimate Notepad++ updates (excluded by path); other tools that ship libcurl.dll inside .claude plugin folders. Analyst assumption: OriginalFileName of the updater is GUP.exe (unverified).
+// Telemetry: Defender for Endpoint P2 (DeviceImageLoadEvents)
+DeviceImageLoadEvents
+| where Timestamp > ago(14d)
+| where FileName =~ "libcurl.dll"
+| where InitiatingProcessFolderPath has_any (@"\.claude\skills", @"\.claude\plugins")
+    or (InitiatingProcessVersionInfoOriginalFileName =~ "GUP.exe"
+        and InitiatingProcessFolderPath !has @"\Notepad++\")
+| project Timestamp, DeviceName, InitiatingProcessFileName, InitiatingProcessFolderPath, FolderPath
+| order by Timestamp desc
+
+// ===== Q1b  Executables started from skills/plugins folders, plus published kit file names =====
+// ATT&CK: T1574.002, T1036.005 (analyst mapping)
+// Expected noise: legitimate skills that bundle helper binaries; review parent and signer.
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where (FolderPath has_any (@"\.claude\skills", @"\.claude\plugins") and FileName endswith ".exe")
+    or FileName in~ ("vibecodecalc.exe", "council-worker.exe", "RightForm.exe")
+| project Timestamp, DeviceName, AccountName, FileName, FolderPath, ProcessCommandLine,
+          InitiatingProcessFileName, InitiatingProcessCommandLine
+| order by Timestamp desc
+
+// ===== Q2  Hidden PowerShell adding Defender exclusions (loader behaviour) =====
+// ATT&CK: T1059.001 PowerShell, T1562.001 Disable or Modify Tools (analyst mapping)
+// Hypothesis: the loader runs powershell Add-MpPreference -ExclusionPath on %TEMP% and C:\ProgramData paths, then cmd /C gpupdate /force.
+// Expected noise: admin scripts, Intune/GPO baselines, installers that add exclusions. Allow-list by parent, signer, account.
+// Telemetry: Defender for Endpoint P2 (DeviceProcessEvents)
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where FileName in~ ("powershell.exe", "pwsh.exe")
+| where ProcessCommandLine has_all ("Add-MpPreference", "ExclusionPath")
+| where ProcessCommandLine has_any (@"ProgramData\Windows\Microsoft", @"ProgramData\Microsoft\Windows", "$env:TEMP")
+| project Timestamp, DeviceName, AccountName, ProcessCommandLine, InitiatingProcessFileName,
+          InitiatingProcessFolderPath, InitiatingProcessSignerType
+| order by Timestamp desc
+
+// ===== Q3  Fake RuntimeBroker.exe outside System32 =====
+// ATT&CK: T1036.005 Match Legitimate Name (analyst mapping)
+// Hypothesis: the trojan installs as C:\ProgramData\Windows\Microsoft\RuntimeBroker.exe; the legitimate binary lives in System32.
+// Expected noise: low; verify any hit by path and signer.
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where FileName =~ "RuntimeBroker.exe"
+| where FolderPath !startswith @"C:\Windows\System32"
+| project Timestamp, DeviceName, AccountName, FolderPath, ProcessCommandLine, InitiatingProcessFileName
+| order by Timestamp desc
+
+// ===== Q4  Persistence: published scheduled-task names in the task cache =====
+// ATT&CK: T1053.005 Scheduled Task (analyst mapping)
+// Hypothesis: four tasks under Microsoft\Windows\... and Microsoft\Location\... names launch the fake RuntimeBroker.
+// Expected noise: low; names are campaign-specific. The TaskCache registry path is an analyst assumption.
+DeviceRegistryEvents
+| where Timestamp > ago(14d)
+| where RegistryKey has "TaskCache"
+| where RegistryKey has_any ("SvcRestartTaskWindowsLogins", "ProgramDataUpdate", "ScheduledDef", "MicrosoftUpdaterMachineCore")
+| project Timestamp, DeviceName, ActionType, RegistryKey, RegistryValueName, InitiatingProcessFileName
+| order by Timestamp desc
+
+// ===== Q5  C2 behaviour (TCP 406/408 to public IPs) + published IOC sweep =====
+// ATT&CK: T1571 Non-Standard Port (analyst mapping), T1071 (IOC sweep)
+// Hypothesis: the trojan talks WebSocket on TCP 406 and GET /task/<id> on TCP 408; published C2 hosts/IPs seen July-Nov 2026.
+// Expected noise: TCP 406/408 is rare; some internal apps use them (excluded when private).
+let ioc_hosts = dynamic(["mopsikimilie.cc", "mopsteam.cc", "moooooooooooops.cv", "promptreel.xo.je"]);
+let ioc_ips = dynamic(["145.63.134.94", "192.162.199.167"]);
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where (RemotePort in (406, 408) and not(ipv4_is_private(RemoteIP)))
+    or RemoteIP in (ioc_ips)
+    or RemoteUrl has_any (ioc_hosts)
+| project Timestamp, DeviceName, InitiatingProcessFileName, InitiatingProcessFolderPath, RemoteIP, RemotePort, RemoteUrl
+| order by Timestamp desc
+
+// Proactive note (hunting, not detection): once tuned, Q2 (threshold: 1 event from a non-admin parent) and Q3 (1 event) are the best candidates for a Defender custom detection.
