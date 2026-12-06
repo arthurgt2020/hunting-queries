@@ -1,0 +1,84 @@
+// ===== H1a: App runtime -> shell, labelled command batches =====
+// Hunt Drop 🧠 24 (builds on Intel Drop 🧠 60) | ATT&CK: T1190, T1059.004, T1505.003
+// Hypothesis: An operator on a PHP/Java/Node app runs labelled, piped shell batches (echo === / ### / ---) through the app process.
+// Expected noise: Deploy scripts and admin tooling run from Java/Node; allow-list by parent path and account.
+// UNTESTED in a live tenant: test and tune before use. Window: 14 days.
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where FolderPath startswith "/"                      // Linux paths only
+| where FileName in~ ("sh", "bash", "dash", "zsh")
+| where InitiatingProcessFileName matches regex @"^(php|php-fpm|php-cgi|java|node|httpd|apache2|nginx)[0-9.]*$"
+| where ProcessCommandLine matches regex @"echo\s+(-[a-zA-Z]+\s+)?.{0,3}(===|###|---)"
+| summarize Batches = count(), Sample = take_any(ProcessCommandLine)
+    by DeviceId, DeviceName, InitiatingProcessFileName, bin(Timestamp, 15m)
+| where Batches >= 5
+| order by Batches desc
+
+// ===== H1b: Burst of distinct commands from an app runtime =====
+// Hunt Drop 🧠 24 (builds on Intel Drop 🧠 60) | ATT&CK: T1190, T1059.004
+// Hypothesis: AI-assisted tempo: 20+ distinct command lines per minute from one application runtime.
+// Expected noise: Java app servers and CI agents can be chatty; raise the threshold or exclude known parents.
+// UNTESTED in a live tenant: test and tune before use. Window: 14 days.
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where FolderPath startswith "/"
+| where InitiatingProcessFileName matches regex @"^(php|php-fpm|php-cgi|java|node|httpd|apache2|nginx)[0-9.]*$"
+| summarize DistinctCmds = dcount(ProcessCommandLine), Sample = make_set(ProcessCommandLine, 5)
+    by DeviceId, DeviceName, InitiatingProcessFileName, bin(Timestamp, 1m)
+| where DistinctCmds >= 20
+| order by DistinctCmds desc
+
+// ===== H2: Credential and key file reads from an application context =====
+// Hunt Drop 🧠 24 (builds on Intel Drop 🧠 60) | ATT&CK: T1552.001, T1552.004
+// Hypothesis: After landing, the operator reads app config, DB credential files and SSH keys using cat/grep/find/head/tar.
+// Expected noise: Backup jobs and admin sessions (sh/bash parents) touch these files; scope to service accounts.
+// UNTESTED in a live tenant: test and tune before use. Window: 14 days.
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where FolderPath startswith "/"
+| where InitiatingProcessFileName matches regex @"^(php|php-fpm|php-cgi|java|node|httpd|apache2|nginx|sh|bash|dash)[0-9.]*$"
+| where FileName in~ ("cat", "grep", "find", "head", "tar")
+| where ProcessCommandLine has_any (".env", "db.inc", "credentials.php", "wp-config.php",
+    "SerializedSystemIni.dat", "mysql.sql-auth.json", "proftpdpasswd", "id_rsa",
+    "authorized_keys", ".netrc", "DB_PASSWORD", "/etc/shadow")
+| project Timestamp, DeviceName, AccountName, InitiatingProcessFileName, FileName, ProcessCommandLine
+| order by Timestamp desc
+
+// ===== H3a: Public webhook exfiltration (curl --data-binary to ntfy.sh) =====
+// Hunt Drop 🧠 24 (builds on Intel Drop 🧠 60) | ATT&CK: T1567.004, T1105
+// Hypothesis: A compromised Linux server posts files to a public notification service with curl.
+// Expected noise: Legitimate ntfy.sh alerting from ops scripts; allow-list the known hosts and accounts.
+// UNTESTED in a live tenant: test and tune before use. Window: 14 days.
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where RemoteUrl has "ntfy.sh"
+| where InitiatingProcessFileName =~ "curl"
+| where InitiatingProcessCommandLine has "--data-binary"
+| where InitiatingProcessFolderPath startswith "/"       // Linux paths only
+| project Timestamp, DeviceName, InitiatingProcessAccountName, InitiatingProcessParentFileName,
+    InitiatingProcessCommandLine, RemoteUrl, RemoteIP, RemotePort
+| order by Timestamp desc
+
+// ===== H3b: IOC sweep (published by Microsoft, 1 Dec 2026) =====
+// Hunt Drop 🧠 24 (builds on Intel Drop 🧠 60) | ATT&CK: T1071, T1105 (analyst mapping)
+// Hypothesis: Any contact with the published console/download infrastructure means exposure; infrastructure rotates, so treat a miss as weak evidence.
+// Expected noise: Low. Extend the list only from the primary report.
+// UNTESTED in a live tenant: test and tune before use. Window: 14 days.
+let IocIPs = dynamic(["2.26.80.51", "78.47.123.137"]);
+let IocDomains = dynamic(["internet-money.xyz"]);
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where RemoteIP in (IocIPs) or RemoteUrl has_any (IocDomains)
+| project Timestamp, DeviceName, InitiatingProcessFileName, InitiatingProcessCommandLine,
+    RemoteUrl, RemoteIP, RemotePort, ActionType
+| order by Timestamp desc
+
+// ===== H3c (optional): PHP web shell hash sweep =====
+// Hunt Drop 🧠 24 (builds on Intel Drop 🧠 60) | ATT&CK: T1505.003
+// Hypothesis: The one published web shell hash is present on a Linux host.
+// Expected noise: Very low, but SHA256 is usually not populated in Defender tables; a miss proves little.
+// UNTESTED in a live tenant: test and tune before use. Window: 14 days.
+DeviceFileEvents
+| where Timestamp > ago(14d)
+| where SHA256 == "9c70b61a4c0da2dd6d8c998a52c7b60c9d4005e2e36e658e94af9f18fb4f13f1"
+| project Timestamp, DeviceName, FolderPath, FileName, InitiatingProcessFileName
