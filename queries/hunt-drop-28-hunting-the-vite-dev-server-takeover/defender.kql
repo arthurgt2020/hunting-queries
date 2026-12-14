@@ -1,0 +1,58 @@
+// HUNT DROP #28 - Defender XDR Advanced Hunting (KQL) - builds on Intel Drop #76
+// UNTESTED in a live tenant: test and tune before use. Window: 14 days.
+
+// ---------- H1: Node/Vite process spawning recon and download tools ----------
+// Hunt: vite-devserver-child-process | ATT&CK: T1190, T1059.003, T1059.001, T1105 (analyst mapping; source names curl/PowerShell/certutil, whoami, hostname)
+// Hypothesis: an exposed Vite dev server (CVE-2026-140097) runs attacker code, so node spawns shells or download tools.
+// Expected noise: developers' npm scripts legitimately spawn cmd/powershell/curl. Tune by InitiatingProcessCommandLine and user group.
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where InitiatingProcessFileName in~ ("node.exe", "node")
+| where FileName in~ ("cmd.exe", "powershell.exe", "pwsh.exe", "curl.exe", "certutil.exe", "whoami.exe", "hostname.exe", "sh", "bash", "curl", "wget")
+| where not(InitiatingProcessCommandLine has "esbuild")
+| project Timestamp, DeviceName, AccountName, InitiatingProcessCommandLine, FileName, ProcessCommandLine
+| order by Timestamp desc
+
+// ---------- H2: dllhost.exe / unsigned loader making direct web connections ----------
+// Hunt: dllhost-web-egress | ATT&CK: T1055.012 (analyst mapping; THN cites retired T1093), T1071.001
+// Hypothesis: Havoc stage 2 beacons over 443; stage 3 is hollowed into dllhost.exe, which rarely talks to the internet.
+// Expected noise: low; some legitimate COM surrogate traffic. Review RemoteUrl and rarity across the estate.
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where InitiatingProcessFileName =~ "dllhost.exe"
+| where RemotePort in (80, 443)
+| where not(ipv4_is_private(RemoteIP))
+| summarize Connections = count(), FirstSeen = min(Timestamp), LastSeen = max(Timestamp) by DeviceName, RemoteIP, RemoteUrl
+| order by Connections desc
+
+// ---------- H2b: Kubernetes-style C2 path from a non-cloud-tool process ----------
+// ATT&CK: T1071.001 | Expected noise: legitimate kubectl/agents; exclude known cluster tooling.
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where RemoteUrl has "/api/v1/pods"
+| where InitiatingProcessFileName !in~ ("kubectl.exe", "kubelet.exe", "chrome.exe", "msedge.exe")
+| project Timestamp, DeviceName, InitiatingProcessFileName, InitiatingProcessCommandLine, RemoteUrl, RemoteIP
+
+// ---------- H3 (Linux dev hosts): Node-initiated key and temp-file drops ----------
+// Hunt: node-ssh-key-drop | ATT&CK: T1098.004 (analyst mapping), T1552.001 (analyst mapping)
+// Hypothesis: post-exploitation backdoor drops an SSH key and hidden temp files (/tmp/.ls1a reported for older implants).
+// Expected noise: developer tooling editing ~/.ssh. Requires Defender for Endpoint on Linux.
+DeviceFileEvents
+| where Timestamp > ago(14d)
+| where (FolderPath startswith "/tmp/.ls1a") or (FileName == "authorized_keys" and InitiatingProcessFileName in~ ("node", "sh", "bash"))
+| project Timestamp, DeviceName, FolderPath, FileName, InitiatingProcessFileName, InitiatingProcessCommandLine
+
+// ---------- IOC sweep (optional; infrastructure rotates) ----------
+// IOCs from THN / SecNews / SecurityOnline reports of Unit 42 research. Real strings below so the query works.
+let iocIps = dynamic(["167.254.242.39", "185.189.160.75"]);
+union
+( DeviceNetworkEvents | where Timestamp > ago(14d)
+  | where RemoteIP in (iocIps) or RemoteUrl has "windows-upgrade.app"
+  | project Timestamp, DeviceName, Source = "net", Detail = strcat(RemoteIP, " ", RemoteUrl), InitiatingProcessFileName ),
+( DeviceProcessEvents | where Timestamp > ago(14d)
+  | where FileName in~ ("cellbudget.exe") or ProcessCommandLine has_any ("167.254.242.39", "windows-upgrade.app") or SHA256 == "ed8381e7d14b8df61dc73133c030d1cce3e51c867853f192792cf5f1518516f0"
+  | project Timestamp, DeviceName, Source = "proc", Detail = ProcessCommandLine, InitiatingProcessFileName ),
+( DeviceFileEvents | where Timestamp > ago(14d)
+  | where FileName in~ ("cellbudget.exe") or SHA256 == "ed8381e7d14b8df61dc73133c030d1cce3e51c867853f192792cf5f1518516f0"
+  | project Timestamp, DeviceName, Source = "file", Detail = strcat(FolderPath, "\\", FileName), InitiatingProcessFileName )
+| order by Timestamp desc

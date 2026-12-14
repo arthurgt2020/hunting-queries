@@ -1,0 +1,48 @@
+// UNTESTED in a live tenant. Test and tune before any production use. Hunting, not detection.
+// ===== Hunt Drop #27 | H1: IIS worker process spawns shell / recon tools =====
+// ATT&CK (analyst mapping; source lists none): T1190, T1059.003, T1059.001, T1033, T1082, T1016, T1049, T1057, T1105
+// Hypothesis: NemesIIS (CVE-2026-142748) runs attacker commands as the app pool identity: w3wp.exe starts cmd.exe / whoami / hostname / PowerShell.
+// Expected noise: apps that legitimately shell out (backup, report, deploy jobs). Allow-list by app pool (InitiatingProcessCommandLine) and command.
+// Window: 14 days.
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where InitiatingProcessFileName =~ "w3wp.exe"
+| where FileName in~ ("cmd.exe","powershell.exe","pwsh.exe","whoami.exe","hostname.exe","net.exe","net1.exe","ipconfig.exe","tasklist.exe","netstat.exe","route.exe","certutil.exe","findstr.exe","curl.exe","bitsadmin.exe","wscript.exe","cscript.exe","mshta.exe")
+| summarize Events=count(), DistinctTools=dcount(FileName), Tools=make_set(FileName, 20), FirstSeen=min(Timestamp), LastSeen=max(Timestamp), SampleCmd=take_any(ProcessCommandLine) by DeviceName, AccountName, AppPool=InitiatingProcessCommandLine
+| order by DistinctTools desc, Events desc
+
+// ===== H2: command-line markers (output staging, secret search, privesc, Defender exclusion) =====
+// ATT&CK (analyst): T1059.003, T1552.001, T1068, T1105, T1562.001
+// Hypothesis: loader writes command output to C:\Windows\TEMP\o_<6 chars>.txt; operators search web roots for machineKey / connection strings, fetch GodPotato with certutil, add Defender exclusions.
+// Expected noise: low for o_ redirects and GodPotato; admins running findstr for connectionString; legitimate Add-MpPreference by IT.
+// Window: 14 days.
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where ProcessCommandLine matches regex @"(?i)(>\s*\S*\\o_[A-Za-z0-9]{6}\.txt|NEMESIIS-RCE|set /a 12345678-1|findstr\s.*(machineKey|connectionString|AWS_ACCESS_KEY_ID)|GodPotato|certutil.*(urlcache|split|-f)\s.*\.exe|Add-MpPreference.*Exclusion)"
+| project Timestamp, DeviceName, AccountName, InitiatingProcessFileName, InitiatingProcessParentFileName, FileName, ProcessCommandLine
+| order by Timestamp desc
+
+// ===== H3: files dropped after exploitation (web shells, miners, persistence) =====
+// ATT&CK (analyst): T1505.003, T1496.001, T1547.001, T1068
+// Hypothesis: small keyed _vti_<6hex>.aspx shells under aspnet_client / system_web / Config / App_Start; ProgramData\netsvc\netsvc.exe miner; Windows\Temp svchost.exe / gp.exe; Startup MicrosoftEdgeUpdate.cmd.
+// Expected noise: low; hunt on a server estate, not workstations. Note: some shells may be backdated, so rely on FileCreated events, not file timestamps.
+// Window: 14 days. ActionType value FileCreated is not listed on the Learn column page (UNVERIFIED value, widely used).
+DeviceFileEvents
+| where Timestamp > ago(14d)
+| where ActionType == "FileCreated"
+| where (FileName matches regex @"(?i)^_vti_[0-9a-f]{6}\.aspx$" and FolderPath matches regex @"(?i)\\(aspnet_client|system_web|Config|App_Start)(\\|$)")
+    or FolderPath startswith @"C:\ProgramData\netsvc"
+    or (FileName in~ ("svchost.exe","gp.exe") and FolderPath startswith @"C:\Windows\Temp")
+    or FileName in~ ("MicrosoftEdgeUpdate.cmd","nm-helper.exe","FinalNimAgent.exe")
+| project Timestamp, DeviceName, FolderPath, FileName, InitiatingProcessFileName, InitiatingProcessCommandLine
+| order by Timestamp desc
+
+// ===== H4 (optional IOC sweep): published network indicators (Huntress, 10 Dec update) =====
+// ATT&CK (analyst): T1071, T1105. Infrastructure rotates: absence proves little. Real strings are used so the query works.
+let iocIPs = dynamic(["129.226.91.205","38.102.85.181","45.39.198.18","149.56.17.168","134.255.225.217","38.242.137.130","180.71.194.241","59.96.60.100","149.104.111.71","132.243.175.158","104.243.43.115"]);
+let iocHosts = dynamic(["td-pool-01.f1push-eino.workers.dev","c05.45-39-198-18.sslip.io","kaquanhao.oss-cn-hongkong.aliyuncs.com"]);
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where RemoteIP in (iocIPs) or RemoteUrl has_any (iocHosts)
+| project Timestamp, DeviceName, RemoteIP, RemotePort, RemoteUrl, InitiatingProcessFileName, InitiatingProcessCommandLine
+| order by Timestamp desc

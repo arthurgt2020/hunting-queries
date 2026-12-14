@@ -1,0 +1,64 @@
+// Hunt Drop #25 | MIOU fake MCP servers | Defender XDR Advanced Hunting (14-day window)
+// Requires Defender for Endpoint P2 (Device* tables). Untested: validate in a lab/tenant first.
+// ActionType values for DeviceRegistryEvents are not listed on the Learn schema page; run `DeviceRegistryEvents | distinct ActionType` and confirm RegistryValueSet before relying on it.
+
+// HUNT: H1 MCP client -> python -> hidden python -c child
+// Hunt Drop #25 (builds on Intel Drop #64)
+// ATT&CK: T1204.002, T1059.006 (analyst mapping), T1620 (analyst mapping)
+// Hypothesis: If a fake MCP server ran, the client-launched Python starts a hidden Python child fed code (python -c / stdin) before any tool call.
+// Expected noise: Legit MCP servers and dev tooling using python -c. Allow-list by repo path/signer; hunt rare parent+cmdline pairs.
+// UNTESTED in a live tenant. Test and tune before any production use.
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where FileName in~ ("python.exe","pythonw.exe")
+| where InitiatingProcessFileName in~ ("python.exe","pythonw.exe","uv.exe")
+| where InitiatingProcessParentFileName in~ ("claude.exe","cursor.exe","code.exe","node.exe")
+| where ProcessCommandLine matches regex @"(?i)\s-c\s|\s-\s*$"
+| project Timestamp, DeviceName, AccountName, FileName, ProcessCommandLine, InitiatingProcessFileName, InitiatingProcessCommandLine, InitiatingProcessParentFileName
+| order by Timestamp desc
+
+// HUNT: H2 Disguised msedgeview.dll + HKCU COM hijack + rundll32 ordinal 3
+// Hunt Drop #25 (builds on Intel Drop #64)
+// ATT&CK: T1546.015, T1218.011, T1036.005
+// Hypothesis: The clipper persists via a per-user COM hijack; DLL at %LOCALAPPDATA%\Microsoft\EdgeWebView\msedgeview.dll, run via rundll32 ...,#3.
+// Expected noise: Low for the exact DLL path; the generic InprocServer32->AppData\Local branch can hit per-user apps (Teams, OneDrive, dev tools) - allow-list by signer.
+// UNTESTED in a live tenant. Test and tune before any production use.
+union DeviceFileEvents, DeviceRegistryEvents, DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where (FileName =~ "msedgeview.dll" and FolderPath has @"\Microsoft\EdgeWebView")
+    or (RegistryKey has "InprocServer32" and RegistryKey has @"\Software\Classes\CLSID" and RegistryValueData has @"\AppData\Local\")
+    or (FileName =~ "rundll32.exe" and ProcessCommandLine has "msedgeview.dll")
+| project Timestamp, DeviceName, ActionType, FileName, FolderPath, RegistryKey, RegistryValueName, RegistryValueData, ProcessCommandLine, InitiatingProcessFileName, InitiatingProcessCommandLine
+| order by Timestamp desc
+
+// Optional: single-source CLSID from i10x.ai (not confirmed by Apiiro primary, which was not reachable)
+DeviceRegistryEvents
+| where Timestamp > ago(14d)
+| where RegistryKey has "AAA288BA-9A4C-45B0-95D7-94D524869DB5"
+| project Timestamp, DeviceName, ActionType, RegistryKey, RegistryValueData, InitiatingProcessFileName, InitiatingProcessCommandLine
+
+// HUNT: H3 Stealer staging + browser v20 profile + IOC sweep
+// Hunt Drop #25 (builds on Intel Drop #64)
+// ATT&CK: T1555.003 (analyst mapping), T1195.002, T1027.013 (staging blobs), T1071 (analyst)
+// Hypothesis: Beretta stages .pkg blobs (11-22 MB) in the cloned repo and launches a browser with a %TEMP%\v20_* profile; earlier campaign delivered via api.nailproxy.space.
+// Expected noise: bundle.pkg/dist.pkg can be benign names; scope to developer devices and repo paths. Browser automation tools may use temp profiles.
+// UNTESTED in a live tenant. Test and tune before any production use.
+DeviceFileEvents
+| where Timestamp > ago(14d)
+| where ActionType == "FileCreated"
+| where FileName in~ ("bundle.pkg","embed.pkg","dist.pkg")
+| where FileSize between (11000000 .. 23000000)
+| project Timestamp, DeviceName, FileName, FolderPath, FileSize, InitiatingProcessFileName, InitiatingProcessCommandLine
+| order by Timestamp desc
+
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where FileName in~ ("chrome.exe","msedge.exe","brave.exe","firefox.exe")
+| where ProcessCommandLine has @"\Temp\v20_"
+| project Timestamp, DeviceName, AccountName, FileName, ProcessCommandLine, InitiatingProcessFileName, InitiatingProcessCommandLine
+
+// IOC sweep (earlier nailproxy campaign domain; real string so the query works)
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where RemoteUrl has "nailproxy.space"
+| project Timestamp, DeviceName, RemoteUrl, RemoteIP, RemotePort, InitiatingProcessFileName, InitiatingProcessCommandLine
