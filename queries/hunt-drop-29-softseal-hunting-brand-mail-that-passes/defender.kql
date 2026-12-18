@@ -1,0 +1,61 @@
+// HUNT DROP #29 - Defender XDR Advanced Hunting (KQL)
+// Generated 2026-12-16. UNTESTED in a live tenant. Builds on Intel Drop #78 (SoftSeal).
+
+// ===== H1a =====
+// HUNT DROP #29 | H1a Brand mail passing auth via Microsoft shared ranges (domain summary)
+// Builds on Intel Drop #78 (SoftSeal) | ATT&CK: T1672, T1656, T1566 (analyst mappings)
+// Hypothesis: If SoftSeal-style mail reached us, brand domains that rarely send via Microsoft 365 show auth-pass mail from Microsoft ranges.
+// Expected noise: Brands that legitimately use M365 or relay through it; bulk senders. Allow-list by domain; raise the share threshold.
+// UNTESTED in a live tenant: test and tune before any production use.
+// Window: 30d (Advanced Hunting retention), longer than the 14d default because the campaign ran Oct-early Dec 2026.
+let EOP = dynamic(["40.92.0.0/15","40.107.0.0/16","52.100.0.0/14","104.47.0.0/17"]); // Microsoft 365 ID 9/10 IPv4 ranges (Learn page dated 10/31/2024; re-check)
+let Brands = dynamic(["github.com","cisco.com","accenture.com","hilton.com","aa.com","ubs.com"]); // EDIT: brands/vendors your users trust (Guardio named these among 101)
+EmailEvents
+| where Timestamp > ago(30d)
+| where EmailDirection == "Inbound"
+| where SenderFromDomain in~ (Brands)
+| extend ViaM365 = iff(isnotempty(SenderIPv4), ipv4_is_in_any_range(SenderIPv4, EOP), false)
+| extend Auth = parse_json(AuthenticationDetails)   // key names (SPF, DMARC) to be confirmed in your tenant
+| extend AuthPass = tostring(Auth.SPF) =~ "pass" and tostring(Auth.DMARC) =~ "pass"
+| summarize Msgs = count(), ViaM365 = countif(ViaM365), ViaM365AuthPass = countif(ViaM365 and AuthPass),
+            Recipients = dcount(RecipientEmailAddress), FirstSeen = min(Timestamp), LastSeen = max(Timestamp),
+            SampleSubject = take_any(Subject), SampleIP = take_any(SenderIPv4) by SenderFromDomain
+| extend ShareViaM365 = round(todouble(ViaM365) / Msgs, 2)
+| where ViaM365AuthPass > 0 and ShareViaM365 < 0.2
+| order by ViaM365AuthPass desc
+
+// ===== H1b =====
+// HUNT DROP #29 | H1b Message-level drill-down for a flagged brand domain
+// Builds on Intel Drop #78 (SoftSeal) | ATT&CK: T1672, T1656, T1566 (analyst mappings)
+// Hypothesis: Messages from a flagged domain via Microsoft ranges with Return-Path matching From are SoftSeal-pattern candidates (Guardio markers, not confirmed by Microsoft).
+// Expected noise: Legitimate M365-hosted senders; marketing platforms on Microsoft infrastructure.
+// UNTESTED in a live tenant: test and tune before any production use.
+let EOP = dynamic(["40.92.0.0/15","40.107.0.0/16","52.100.0.0/14","104.47.0.0/17"]); // Microsoft 365 ID 9/10 IPv4 ranges (Learn page dated 10/31/2024; re-check)
+let Dom = "example-brand.com"; // EDIT: SenderFromDomain flagged by H1a
+EmailEvents
+| where Timestamp > ago(30d)
+| where EmailDirection == "Inbound" and SenderFromDomain =~ Dom
+| where iff(isnotempty(SenderIPv4), ipv4_is_in_any_range(SenderIPv4, EOP), false)
+| extend ReturnPathMatchesFrom = SenderMailFromDomain =~ SenderFromDomain
+| project Timestamp, NetworkMessageId, SenderFromAddress, SenderMailFromAddress, ReturnPathMatchesFrom, SenderIPv4,
+          RecipientEmailAddress, Subject, AuthenticationDetails, Connectors, DeliveryAction, DeliveryLocation,
+          ThreatTypes, DetectionMethods, UrlCount, AttachmentCount
+| order by Timestamp desc
+
+// ===== H2 =====
+// HUNT DROP #29 | H2 Mail-flow drift: inbound connectors, Enhanced Filtering skip-list, header-stripping rules
+// Builds on Intel Drop #78 (SoftSeal) | ATT&CK: T1562 (analyst mapping, loose)
+// Hypothesis: SoftSeal chained OnPremises inbound connector + EFSkipLastIP + header-stripping mail flow rule in the attacker's own tenant; the same changes in our tenant are unexpected drift or admin misuse.
+// Expected noise: Planned hybrid / gateway onboarding. Allow-list known change windows and admin accounts.
+// UNTESTED in a live tenant: test and tune before any production use.
+// Window: 14d. Requires Defender for Cloud Apps with the Microsoft 365 activities connector enabled so Exchange admin events reach CloudAppEvents.
+// Application value and Exchange cmdlet ActionType names to be confirmed in your tenant; RemoveHeader parameter name is analyst knowledge (not opened this run).
+CloudAppEvents
+| where Timestamp > ago(14d)
+| where Application has "Exchange"
+| where ActionType in~ ("New-InboundConnector", "Set-InboundConnector", "New-TransportRule", "Set-TransportRule")
+| extend Raw = tostring(RawEventData)
+| where (ActionType has "InboundConnector" and Raw has_any ("EFSkipLastIP", "EFSkipIPs", "OnPremises"))
+     or (ActionType has "TransportRule" and Raw has_any ("RemoveHeader", "Received"))
+| project Timestamp, ActionType, Application, AccountDisplayName, AccountId, IsAdminOperation, IPAddress, CountryCode, UserAgent, ObjectName, Raw
+| order by Timestamp desc

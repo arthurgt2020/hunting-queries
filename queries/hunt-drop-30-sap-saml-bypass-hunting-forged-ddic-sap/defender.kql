@@ -1,0 +1,43 @@
+// Hunt Drop #30 - SAP NetWeaver CVE-2026-120017 SAML bypass (builds on Intel Drop #83)
+// UNTESTED in a live tenant. Test and tune before use. Window: 14 days.
+// Licensing: Defender for Endpoint P2 (Linux/Windows SAP hosts); Entra ID P2 for EntraIdSignInEvents.
+
+// ===== H1: public inbound bursts to SAP ICM ports (T1190, analyst mapping) =====
+// Hypothesis: forged-SAML tooling sends rapid requests to the ACS endpoint. EDR sees only TCP, not HTTP paths.
+// Expected noise: scanners, load balancers, reverse proxies (the proxy IP will be the RemoteIP). Fidelity: LOW.
+// NOTE: ActionType "InboundConnectionAccepted" is not listed on the Microsoft Learn table page; confirm in the portal schema reference.
+let SapHosts = dynamic(["sap-host-1","sap-host-2"]);   // set to your SAP hosts
+let SapPorts = dynamic([443,8000,44300,50000]);         // set to your ICM HTTP/HTTPS ports
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where DeviceName in~ (SapHosts) and LocalPort in (SapPorts)
+| where ActionType == "InboundConnectionAccepted"
+| where ipv4_is_private(RemoteIP) == false
+| summarize Conns = count(), FirstSeen = min(Timestamp), LastSeen = max(Timestamp) by DeviceName, RemoteIP, LocalPort, bin(Timestamp, 5m)
+| where Conns >= 20
+| order by Conns desc
+
+// ===== H2: SAP process spawning shells/downloaders (T1059, analyst follow-on; NOT observed in sources) =====
+// Hypothesis: if a forged privileged session leads to OS command execution, SAP processes spawn shells.
+// Expected noise: HIGH. sapstartsrv/disp+work legitimately run scripts. Allow-list known command lines before use.
+let SapProcs = dynamic(["disp+work","sapstartsrv","jstart","icman","sapwebdisp","gwrd"]);
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where InitiatingProcessFileName in~ (SapProcs) or InitiatingProcessParentFileName in~ (SapProcs)
+| where FileName in~ ("sh","bash","dash","zsh","curl","wget","nc","ncat","python","python3","perl","cmd.exe","powershell.exe","pwsh.exe")
+| project Timestamp, DeviceName, AccountName, InitiatingProcessParentFileName, InitiatingProcessFileName, FileName, ProcessCommandLine
+| order by Timestamp desc
+
+// ===== H3: IdP-side sign-in baseline for the SAP SSO app (T1078 / T1606.002, analyst mapping) =====
+// Hypothesis: forged SAML logons have NO matching IdP sign-in. This lists real IdP sign-ins per user so you can diff them against
+// SAP Security Audit Log SAML logons (esp. DDIC, SAP*, firefighter IDs). The diff is manual / done in your SIEM.
+// Expected noise: low; Application name must be set to your SAP enterprise app. ErrorCode == 0 means success (confirm type in schema).
+EntraIdSignInEvents
+| where Timestamp > ago(14d)
+| where Application has "SAP" or ResourceDisplayName has "SAP"
+| where ErrorCode == 0
+| summarize SignIns = count(), LastSeen = max(Timestamp), IPs = make_set(IPAddress, 10) by AccountUpn, Application
+| order by LastSeen desc
+
+// Promotion note: H1 is too generic for a custom detection. H3 plus SAP audit-log ingestion (Sentinel) could become an analytic rule:
+// SAML logon by DDIC / SAP* / emergency user with no IdP sign-in within 2 minutes. H2 only after allow-listing, threshold >= 1 per host.
