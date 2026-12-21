@@ -1,0 +1,63 @@
+// ===== Hunt Drop #31 | SUOMIRAT (Intel Drop #88) | Microsoft Defender XDR Advanced Hunting =====
+// Source: Elastic Security Labs 18 Dec 2026 (primary). ALL QUERIES UNTESTED in a live tenant: test and tune before use.
+// Licensing: Defender for Endpoint P2 (device tables). ActionType values are not listed on the Learn column pages; confirm in the portal schema reference.
+
+// ---------- H1: ClickFix paste-and-run bootstrap ----------
+// Hunt Drop #31 H1 | ClickFix bootstrap fetch
+// ATT&CK: T1204.004, T1197, T1105 (source-listed)
+// Hypothesis: a pasted command runs cmd /c start /min with curl.exe or bitsadmin /transfer pulling /ue/c|x|b/<id> into AppData\Microsoft\Windows\Themes.
+// Expected noise: legitimate installers using bitsadmin/curl; allow-list by signer/parent.
+DeviceProcessEvents
+| where Timestamp > ago(14d)
+| where FileName in~ ("cmd.exe", "curl.exe", "bitsadmin.exe", "powershell.exe")
+| where ProcessCommandLine matches regex @"/ue/[cxb]/"
+    or (ProcessCommandLine has_any ("curl", "bitsadmin") and ProcessCommandLine contains @"Windows\Themes")
+    or (InitiatingProcessFileName =~ "explorer.exe" and FileName =~ "cmd.exe"
+        and ProcessCommandLine has_all ("start", "/min") and ProcessCommandLine has_any ("curl", "bitsadmin"))
+| project Timestamp, DeviceName, AccountName, FileName, ProcessCommandLine, InitiatingProcessFileName, InitiatingProcessCommandLine
+| order by Timestamp desc
+
+// ---------- H2: renamed signed loader, side-loaded DLL, persistence ----------
+// Hunt Drop #31 H2 | vclreg.exe / vclx370 loader artefacts
+// ATT&CK: T1553.005, T1059 (source-listed); Run key / Startup persistence = analyst mapping T1547.001
+// Hypothesis: vclreg.exe -q vclx370.bpl runs from the user Themes folder; ThemeCache Run value or ThemeCache.cmd appears for fallback persistence.
+// Expected noise: low for these names; vclreg.exe is also a legitimate Embarcadero runtime tool name on developer hosts.
+union
+(DeviceProcessEvents
+ | where Timestamp > ago(14d)
+ | where FileName =~ "vclreg.exe" or ProcessCommandLine has_any ("vclx370", "vclimg370")
+ | project Timestamp, DeviceName, Source="process", Evidence=ProcessCommandLine, Detail=FolderPath, Actor=InitiatingProcessFileName),
+(DeviceFileEvents
+ | where Timestamp > ago(14d)
+ | where ActionType in ("FileCreated", "FileRenamed")
+ | where FileName in~ ("vclx370.bpl", "vclx370.dat", "vclimg370.bpl", "vclimg370-host.exe", "ThemeCache.cmd", ".vclimg370.tmp")
+     or (FileName =~ "vclreg.exe" and FolderPath contains @"Windows\Themes")
+ | project Timestamp, DeviceName, Source="file", Evidence=FileName, Detail=FolderPath, Actor=InitiatingProcessFileName),
+(DeviceRegistryEvents
+ | where Timestamp > ago(14d)
+ | where ActionType == "RegistryValueSet"
+ | where RegistryKey endswith @"\CurrentVersion\Run" and RegistryValueName =~ "ThemeCache"
+ | project Timestamp, DeviceName, Source="registry", Evidence=RegistryValueName, Detail=RegistryValueData, Actor=InitiatingProcessFileName)
+| order by Timestamp desc
+
+// ---------- H3: C2 IOC sweep, DGA-shaped lookups, SMB sweep ----------
+// Hunt Drop #31 H3 | SUOMIRAT egress and SMB spread
+// ATT&CK: T1071.001, T1568.002, T1021.002, T1570 (source-listed)
+// Hypothesis: loader egress over HTTPS to published C2 domains or to word+4-digit .com/.net DGA names; worm module probes TCP 445 on many hosts.
+// Expected noise: DGA-shape regex is broad (CDN-style names); the 445 fan-out threshold (10) is an analyst value, tune to your estate.
+let ioc = dynamic(["cdnbox7258.com","syncjob4080.com","webupdate6281.net","authmail8781.net","syncservice9638.com","linktrust1611.com","glegchner.com"]);
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where RemoteUrl has_any (ioc)
+    or InitiatingProcessFileName =~ "vclreg.exe"
+    or (RemoteUrl matches regex @"(?i)^[a-z]{3,14}\d{4}\.(com|net)$" and InitiatingProcessFolderPath contains @"\AppData\")
+| project Timestamp, DeviceName, InitiatingProcessAccountName, RemoteUrl, RemoteIP, RemotePort, InitiatingProcessFileName, InitiatingProcessFolderPath
+| order by Timestamp desc
+
+// SMB fan-out from user-writable paths (hourly)
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where RemotePort == 445 and ActionType == "ConnectionSuccess"
+| where InitiatingProcessFolderPath contains @"\AppData\"
+| summarize Targets = dcount(RemoteIP) by DeviceName, InitiatingProcessFileName, InitiatingProcessFolderPath, bin(Timestamp, 1h)
+| where Targets >= 10
