@@ -1,0 +1,138 @@
+// =====================================================================
+// HUNT DROP #32 | Storm-3429: abused Ivanti ITSM integration secrets
+// Builds on Intel Drop #89 | Microsoft Defender XDR Advanced Hunting
+// UNTESTED in a live tenant. Test and tune before use. Hunting only.
+// Window: runs from 17 Dec 2026 (first activity, per Ivanti) with a
+// baseline of up to 30 days. Advanced Hunting keeps 30 days, so the
+// 17 Dec events start to age out around 16 Jan 2027. Export early.
+// NameHint is a starting guess. Replace it with your own list of app
+// IDs that were ever shared with Ivanti ITSM.
+// =====================================================================
+
+// === H1 | ITSM-linked app signs in from an IP outside its baseline
+// ATT&CK: T1078.004, T1199
+// Hypothesis: a stolen but valid app secret is used from a network the
+//   integration never used before, often next to invalid-secret errors.
+// Needs: Entra ID P2 (EntraIdSpnSignInEvents)
+// Expected noise: vendor egress changes, DR failover, newly added apps
+let HuntStart = datetime(2026-12-17);
+let NameHint = @"(?i)(ivanti|itsm|neurons|\bheat\b|service\s?desk)";
+let Sp = EntraIdSpnSignInEvents
+    | where Timestamp > ago(30d)
+    | where coalesce(IsManagedIdentity, false) == false
+    | where ServicePrincipalName matches regex NameHint
+        or Application matches regex NameHint;
+let Baseline = Sp
+    | where Timestamp < HuntStart and ErrorCode == 0
+    | distinct ApplicationId, IPAddress;
+Sp
+| where Timestamp >= HuntStart
+| join kind=leftanti Baseline on ApplicationId, IPAddress
+| summarize Success = countif(ErrorCode == 0),
+            BadSecret = countif(ErrorCode in (7000215, 7000222)),
+            FirstSeen = min(Timestamp), LastSeen = max(Timestamp),
+            Resources = make_set(ResourceDisplayName, 10),
+            Agents = make_set(UserAgent, 5)
+    by ApplicationId, ServicePrincipalName, IPAddress, Country
+| extend Lead = case(
+    Success > 0 and BadSecret > 0, "1 - bad secret and success",
+    Success > 0 and Country in ("HK", "CN", "SG"), "2 - success from reported region",
+    Success > 0, "3 - success from new IP",
+    "4 - failures only")
+| order by Lead asc, FirstSeen asc
+
+// === H2 | ITSM-linked app reads directory and mailbox data in Graph
+// ATT&CK: T1087.004, T1114.002
+// Hypothesis: after sign-in the app calls Graph for tenant details,
+//   users, directory roles, mail folders and messages.
+// Needs: GraphAPIAuditEvents populated in the tenant
+// Expected noise: normal ticket-by-email polling of a few mailboxes
+let HuntStart = datetime(2026-12-17);
+let NameHint = @"(?i)(ivanti|itsm|neurons|\bheat\b|service\s?desk)";
+let ItsmApps = EntraIdSpnSignInEvents
+    | where Timestamp > ago(30d)
+    | where ServicePrincipalName matches regex NameHint
+        or Application matches regex NameHint
+    | distinct ApplicationId;
+GraphAPIAuditEvents
+| where Timestamp >= HuntStart
+| where ApplicationId in (ItsmApps)
+| extend Path = tolower(tostring(parse_url(RequestUri).Path))
+| extend Area = case(
+    Path has_any ("messages", "mailfolders"), "Mailbox",
+    Path has "directoryroles", "Privileged roles",
+    Path has "organization", "Tenant details",
+    Path has "users", "Users",
+    "Other")
+| where Area != "Other"
+| extend Mailbox = iff(Area == "Mailbox", extract(@"/users/([^/]+)/", 1, Path), "")
+| summarize Requests = count(),
+            Areas = make_set(Area),
+            Mailboxes = dcountif(Mailbox, isnotempty(Mailbox)),
+            SearchCalls = countif(RequestUri contains "$search"),
+            Denied = countif(ResponseStatusCode in ("401", "403")),
+            Sample = make_set(Path, 10)
+    by ApplicationId, ServicePrincipalId, IpAddress, bin(Timestamp, 1h)
+| where array_length(Areas) >= 2 or Mailboxes >= 5 or SearchCalls > 0
+| order by Requests desc
+
+// === H3 | New credentials, owners or grants on applications
+// ATT&CK: T1098.001 (T1098.003 for role and permission grants)
+// Hypothesis: the actor adds its own credential or permission so access
+//   survives rotation of the stolen secret.
+// Needs: Defender for Cloud Apps with the Microsoft 365 connector
+// Expected noise: admins rotating secrets this week, on Ivanti's advice.
+//   Match every hit to a change ticket.
+let HuntStart = datetime(2026-12-17);
+let NameHint = @"(?i)(ivanti|itsm|neurons|\bheat\b|service\s?desk)";
+CloudAppEvents
+| where Timestamp >= HuntStart
+| where ActionType has_any (
+    "Add service principal credentials",
+    "Certificates and secrets management",
+    "Add owner to application",
+    "Add owner to service principal",
+    "Add app role assignment to service principal",
+    "Add delegated permission grant",
+    "Consent to application")
+| extend ItsmLinked = tostring(RawEventData) matches regex NameHint
+| extend DoneByApp = AccountType =~ "Application"
+| project Timestamp, ActionType, ItsmLinked, DoneByApp, AccountDisplayName,
+          AccountObjectId, IPAddress, CountryCode, ObjectName, ObjectId,
+          UserAgent, RawEventData
+| order by ItsmLinked desc, DoneByApp desc, Timestamp asc
+
+// === IOC | Sweep for the 23 suspect IPs published by Ivanti
+// ATT&CK: T1078.004
+// An IP match alone does not confirm compromise (Nomios). The actor has
+// also used infrastructure that is not on this list.
+let HuntStart = datetime(2026-12-17);
+let BadIps = dynamic([
+    "43.129.162.44","43.132.115.221","43.132.131.52","43.132.192.10",
+    "43.132.193.105","43.132.198.185","43.135.15.21","43.135.19.148",
+    "43.135.41.35","43.135.87.132","43.154.207.124","43.159.193.195",
+    "43.162.132.81","43.162.133.89","43.162.217.241","101.32.72.225",
+    "101.32.76.2","101.32.202.214","101.32.207.229","119.28.10.96",
+    "124.156.107.54","129.226.67.248","150.109.104.46"]);
+union isfuzzy=true
+    (EntraIdSpnSignInEvents
+        | where Timestamp >= HuntStart and IPAddress in (BadIps)
+        | project Timestamp, Source = "App sign-in", IP = IPAddress,
+                  Who = ServicePrincipalName, Detail = tostring(ErrorCode)),
+    (EntraIdSignInEvents
+        | where Timestamp >= HuntStart and IPAddress in (BadIps)
+        | project Timestamp, Source = "User sign-in", IP = IPAddress,
+                  Who = AccountUpn, Detail = tostring(ErrorCode)),
+    (GraphAPIAuditEvents
+        | where Timestamp >= HuntStart and IpAddress in (BadIps)
+        | project Timestamp, Source = "Graph", IP = IpAddress,
+                  Who = ApplicationId, Detail = RequestUri),
+    (CloudAppEvents
+        | where Timestamp >= HuntStart and IPAddress in (BadIps)
+        | project Timestamp, Source = "Cloud app", IP = IPAddress,
+                  Who = AccountDisplayName, Detail = ActionType),
+    (DeviceNetworkEvents
+        | where Timestamp >= HuntStart and RemoteIP in (BadIps)
+        | project Timestamp, Source = "Endpoint", IP = RemoteIP,
+                  Who = DeviceName, Detail = InitiatingProcessFileName)
+| order by Timestamp asc
