@@ -1,0 +1,94 @@
+// =====================================================================
+// HUNT DROP #35 - PyMilvus 3.0.6 import-time stealer (builds on Intel Drop #94)
+// Platform: Microsoft Defender XDR Advanced Hunting (KQL)
+// STATUS: UNTESTED in a live tenant. Test and tune before use. Run each block on its own.
+// =====================================================================
+
+// ---------------------------------------------------------------------
+// H1 - Where did the malicious release land? (exposure scoping)
+// ATT&CK: T1195.002 (analyst mapping)
+// Hypothesis: a developer host, CI runner or AI server pulled pymilvus 3.0.6 or 3.1.0rc122.
+// Expected noise: Low for BadVersion == true. Unpinned installs are leads to check with
+//   "pip show pymilvus" (never import the package to check it).
+// Gap: MDE does not record every file written, mainly on Linux. Also search lockfiles,
+//   container images, CI caches and internal PyPI mirrors.
+// ---------------------------------------------------------------------
+let BadRx = @"(?i)pymilvus\W{0,3}(3\.0\.6|3\.1\.0rc122)(\D|$)";
+union
+  ( DeviceProcessEvents
+    | where Timestamp > ago(14d)
+    | where ProcessCommandLine has_any ("pymilvus", "langchain-milvus", "milvus-haystack")
+    | where ProcessCommandLine has_any ("install", "add", "sync", "download")
+    | project Timestamp, DeviceId, DeviceName, Account = AccountName, Source = "Process",
+              Evidence = ProcessCommandLine ),
+  ( DeviceFileEvents
+    | where Timestamp > ago(14d)
+    | where FolderPath contains "pymilvus-3.0.6" or FolderPath contains "pymilvus-3.1.0rc122"
+         or FileName startswith "pymilvus-3.0.6" or FileName startswith "pymilvus-3.1.0rc122"
+    | project Timestamp, DeviceId, DeviceName, Account = InitiatingProcessAccountName, Source = "File",
+              Evidence = strcat(FolderPath, " | ", FileName) )
+| extend BadVersion = Evidence matches regex BadRx
+| summarize FirstSeen = min(Timestamp), LastSeen = max(Timestamp), Evidence = make_set(Evidence, 10)
+    by DeviceName, Account, Source, BadVersion
+| order by BadVersion desc, FirstSeen asc
+
+// ---------------------------------------------------------------------
+// H2 - Python talking to a bare public IP on an unusual port (behavioural)
+// ATT&CK: T1059.006, T1041, T1571 (analyst mapping)
+// Hypothesis: a fixed version of this payload would POST from python to a raw IP on 8080.
+// Expected noise: Medium. Vector databases, model servers and internal tools on public IPs.
+//   Allow-list by RemoteIP + script path. HostCount <= 2 keeps only rare destinations.
+// ---------------------------------------------------------------------
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where InitiatingProcessFileName matches regex @"(?i)^python"
+| where RemoteIPType == "Public" and RemotePort !in (53, 80, 443)
+| where isempty(RemoteUrl) or RemoteUrl matches regex @"^(https?://)?\d{1,3}(\.\d{1,3}){3}"
+| summarize HostCount = dcount(DeviceId), Hosts = make_set(DeviceName, 10), Connections = count(),
+            FirstSeen = min(Timestamp), LastSeen = max(Timestamp),
+            CommandLines = make_set(InitiatingProcessCommandLine, 5)
+    by RemoteIP, RemotePort
+| where HostCount <= 2
+| order by FirstSeen desc
+
+// ---------------------------------------------------------------------
+// H3 - New package, then a rare destination within the hour (behavioural)
+// ATT&CK: T1195.002, T1059.006, T1041 (analyst mapping)
+// Hypothesis: import-time malware runs soon after install, so a rare python destination
+//   appears within 60 minutes of a package install on the same host.
+// Expected noise: Medium. Test suites and new SDKs contact new hosts for good reasons.
+// ---------------------------------------------------------------------
+let Installs = DeviceProcessEvents
+    | where Timestamp > ago(14d)
+    | where ProcessCommandLine matches regex @"(?i)\b(pip3?|uv|poetry|pipenv|conda)\b.{0,80}\b(install|add|sync)\b"
+    | summarize InstallCmd = take_any(ProcessCommandLine) by DeviceId, InstallTime = bin(Timestamp, 5m);
+let PyNet = DeviceNetworkEvents
+    | where Timestamp > ago(14d)
+    | where InitiatingProcessFileName matches regex @"(?i)^python" and RemoteIPType == "Public"
+    | where not(InitiatingProcessCommandLine matches regex @"(?i)\b(pip3?|poetry|pipenv|conda)\b")
+    | where not(RemoteUrl has_any ("pypi.org", "pythonhosted.org", "anaconda.org"));
+let RareIPs = PyNet
+    | summarize HostCount = dcount(DeviceId) by RemoteIP
+    | where HostCount <= 2;
+PyNet
+| join kind=inner RareIPs on RemoteIP
+| join kind=inner Installs on DeviceId
+| where Timestamp between (InstallTime .. (InstallTime + 1h))
+| summarize FirstEgress = min(Timestamp), InstallCmds = make_set(InstallCmd, 5),
+            PyCmds = make_set(InitiatingProcessCommandLine, 5)
+    by DeviceName, RemoteIP, RemotePort, RemoteUrl
+| order by FirstEgress desc
+
+// ---------------------------------------------------------------------
+// IOC sweep - the published collection server
+// ATT&CK: T1041 (analyst mapping)
+// Hypothesis: a working variant of the payload reached its server.
+// Expected noise: None expected. As shipped, the payload fails before it sends, so an empty
+//   result does NOT clear a host that imported 3.0.6. Any hit is an incident.
+// ---------------------------------------------------------------------
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where RemoteIP == "131.162.125.176"
+| project Timestamp, DeviceName, InitiatingProcessAccountName, InitiatingProcessFileName,
+          InitiatingProcessCommandLine, RemoteIP, RemotePort, ActionType
+| order by Timestamp asc
